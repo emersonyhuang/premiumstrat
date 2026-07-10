@@ -1,0 +1,85 @@
+"""
+Educational/operational tool only. Not financial advice. Past strategy descriptions
+are not guarantees of future performance.
+
+All strategy, risk, and gateway parameters live here. There is exactly one runtime
+mode switch (MODE) and it only ever takes the values "backtest" or "paper" — there
+is no "live" value, no --live flag, and no code path anywhere in this project that
+constructs a Moomoo trade context with TrdEnv.REAL. See gateway/moomoo_client.py.
+"""
+
+MODE = "backtest"  # "backtest" | "paper" — validated at CLI startup, nothing else is valid
+TRD_ENV = "SIMULATE"  # Moomoo paper-trading environment; hardcoded, never overridden to REAL
+
+MOOMOO_HOST = "127.0.0.1"
+MOOMOO_PORT = 11111
+
+# --- ETF Premium Strategy ---
+ETF_BASKET = []  # user must populate; no default list is prescribed as a recommendation
+ETF_TARGET_DELTA = 0.20
+ETF_TARGET_DTE = 7
+ETF_DTE_TOLERANCE_DAYS = 2
+ETF_ROTATION_WEEKS = 4
+ETF_DELTA_HEDGE = False
+ETF_HEDGE_ENABLED = False
+ETF_HEDGE_DTE = 90
+ETF_MIN_OPEN_INTEREST = 100
+ETF_MIN_VOLUME = 10
+
+# --- VRP screen ---
+MAX_IV_PERCENTILE = 80
+IV_RV_LOOKBACK_DAYS = 252
+IV_RV_MATURITY_DAYS = 30
+REALIZED_VOL_WINDOW_DAYS = 20
+
+# --- Earnings Premium Strategy ---
+EARNINGS_STRUCTURE = "straddle"  # "straddle" | "strangle"
+EARNINGS_ENTRY_MINUTES_BEFORE_CLOSE = 15
+EARNINGS_CRUSH_WAIT_THRESHOLD = 1.1
+EARNINGS_BREACH_MULTIPLIER = 1.0
+EARNINGS_IV_CRUSH_EXIT_PCT = 0.10
+EARNINGS_MAX_HOLD_MINUTES = 90
+EARNINGS_MAX_NAMES_PER_NIGHT = 10
+EARNINGS_MAX_PORTFOLIO_ALLOCATION_PCT = 0.20
+EARNINGS_MIN_OPEN_INTEREST = 50
+EARNINGS_MIN_VOLUME = 5
+
+# --- Risk / bankroll ---
+MAX_RISK_PER_TRADE_PCT = 0.03
+MAX_PORTFOLIO_ALLOCATION_PCT = 0.50
+STOP_LOSS_MULTIPLE_OF_CREDIT = 2.0
+SPREAD_STOP_LOSS_PCT = 0.60
+PROFIT_TARGET_PCT_OF_MAX_CREDIT = 0.60
+STRESS_STDEV_MOVE = 2.0  # underlying +/- N stdev move used for margin-at-risk proxy
+
+# --- Friday roll ---
+FRIDAY_ROLL_MINUTES_BEFORE_CLOSE = 30
+ASSIGNMENT_BUFFER_PCT = 0.01
+CLOSE_FOR_DUST = True
+
+# --- Chain quality filter ---
+MAX_BID_ASK_SPREAD_PCT_OF_MID = 0.15
+DELTA_SELECTION_TOLERANCE = 0.03
+
+# --- Execution ---
+ORDER_TIMEOUT_SECONDS = 20
+LIMIT_PRICE_IMPROVEMENT_TICKS = 1
+MAX_REPRICE_ATTEMPTS = 3
+
+# --- Gateway resilience ---
+GATEWAY_MAX_RETRIES = 3
+GATEWAY_RETRY_BASE_DELAY_SECONDS = 0.5
+GATEWAY_QUOTA_WINDOW_SECONDS = 30
+GATEWAY_QUOTA_MAX_REQUESTS = 60
+
+# --- Backtest ---
+BACKTEST_DATA_CACHE_DIR = "backtest/_cache"
+
+# --- Kill switch ---
+STOP_SENTINEL_PATH = "control/STOP"
+
+_VALID_MODES = ("backtest", "paper")
+if MODE not in _VALID_MODES:
+    raise ValueError(f"MODE must be one of {_VALID_MODES}, got {MODE!r}")
+if TRD_ENV != "SIMULATE":
+    raise ValueError("TRD_ENV must be SIMULATE; real-money trading is not implemented in this codebase")

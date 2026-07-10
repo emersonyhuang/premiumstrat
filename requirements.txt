@@ -1,0 +1,5 @@
+moomoo-api
+pandas
+numpy
+python-dotenv
+pytest

@@ -1,0 +1,13 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+backtest/_cache/
+journal/*.sqlite3
+journal/*.db
+*.csv
+!tests/**/*.csv
+control/STOP
