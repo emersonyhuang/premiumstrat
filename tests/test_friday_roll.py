@@ -196,3 +196,35 @@ def test_run_friday_roll_rotates_out_when_disqualified_at_rotation_limit(monkeyp
 
     assert results[0]["reentered_trade_id"] is None
     assert strategy.state["SPY"].open_trade_id is None  # rotated out, not reentered
+
+
+# -- EtfPremiumWithRoll (multi-day backtest composition) -------------------------
+
+
+def test_etf_premium_with_roll_reenters_automatically_across_a_multiday_run(monkeypatch, logger):
+    """
+    Regression test: strategy.on_bar alone only ever opens one position per
+    ticker and never closes it, so a multi-day backtest would silently stop
+    trading a ticker forever after its first fill. EtfPremiumWithRoll must roll
+    the position through its weekly expiration without any extra CLI/test glue.
+    """
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
+    prices = {"SPY": _price_series(300, daily_sigma=0.003)}
+    ivs = {"SPY": _flat_iv(300, level=0.20)}
+    ivs["SPY"].iloc[200:] = 0.10  # keeps IV percentile low enough to qualify throughout
+
+    # Pin spot at 500 for every date in the run so it stays centered between the
+    # static chain's 480/520 strikes across every weekly roll.
+    all_dates = [d.date() for d in prices["SPY"].index]
+    spot_override = {d: 500.0 for d in all_dates}
+    ds = FakeDataSource(prices, ivs, _standard_chain(), spot_override=spot_override)
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+    runner = friday_roll.EtfPremiumWithRoll(strategy, mode="backtest")
+
+    trading_days = list(prices["SPY"].index[250:280])  # spans at least two weekly expirations
+    engine.run(runner, trading_days)
+
+    trades = logger.get_trades(mode="backtest")
+    assert len(trades) >= 2  # the original entry plus at least one roll

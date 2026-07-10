@@ -183,10 +183,20 @@ def model_chain_snapshot(
     spread_pct = config.BACKTEST_SYNTHETIC_SPREAD_PCT if synthetic_spread_pct is None else synthetic_spread_pct
 
     if strikes is None:
-        step = spot * config.BACKTEST_MODELED_STRIKE_STEP_PCT
-        span = spot * config.BACKTEST_MODELED_STRIKE_RANGE_PCT
-        lo, hi = spot - span, spot + span
-        n_steps = max(int(round((hi - lo) / step)), 1)
+        # Scale the grid to the option's own 1-stdev move rather than a fixed
+        # percentage of spot: a fixed 1%-of-spot step is far too coarse for a
+        # short-dated, low-IV weekly option (the ETF Premium Strategy's typical
+        # case) — delta can swing well past a tight +/-0.03 selection tolerance
+        # between two adjacent strikes, making every delta-targeted entry fail.
+        stdev_move = spot * iv * (t_years**0.5) if (iv > 0 and t_years > 0) else 0.0
+        if stdev_move > 0:
+            step = max(stdev_move / config.BACKTEST_MODELED_STRIKES_PER_STDEV, 0.01)
+            span = stdev_move * config.BACKTEST_MODELED_STDEV_RANGE
+        else:
+            step = spot * config.BACKTEST_MODELED_STRIKE_STEP_PCT
+            span = spot * config.BACKTEST_MODELED_STRIKE_RANGE_PCT
+        lo, hi = max(spot - span, 0.01), spot + span
+        n_steps = min(max(int(round((hi - lo) / step)), 1), 2000)  # safety cap on grid size
         strikes = [round(lo + i * step, 2) for i in range(n_steps + 1)]
 
     rows = []

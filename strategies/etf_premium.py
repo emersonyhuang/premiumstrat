@@ -98,13 +98,20 @@ class EtfPremiumStrategy:
         if call_row is None or put_row is None:
             return None
 
-        for row in (call_row, put_row):
-            oi = row.get("open_interest")
-            vol = row.get("volume")
-            if oi is None or oi < config.ETF_MIN_OPEN_INTEREST:
-                return None
-            if vol is None or vol < config.ETF_MIN_VOLUME:
-                return None
+        # Liquidity is only checked against real (HISTORICAL/live) quotes. A
+        # Black-Scholes MODELED chain has no open interest/volume to report — it's
+        # None by construction (see backtest/data_loader.py) — so there's nothing
+        # honest to gate on; enforcing a real-world liquidity minimum against a
+        # purely theoretical price would just make every backtest without a real
+        # chain vendor untradeable.
+        if str(call_row.get("source")) != "MODELED":
+            for row in (call_row, put_row):
+                oi = row.get("open_interest")
+                vol = row.get("volume")
+                if oi is None or oi < config.ETF_MIN_OPEN_INTEREST:
+                    return None
+                if vol is None or vol < config.ETF_MIN_VOLUME:
+                    return None
 
         legs = [
             Leg(call_put="CALL", side="SHORT", strike=float(call_row["strike"]), qty=1),

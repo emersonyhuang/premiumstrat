@@ -100,6 +100,23 @@ def test_model_chain_snapshot_default_strike_grid_spans_spot():
     assert df["strike"].max() > 500.0
 
 
+def test_model_chain_snapshot_default_grid_resolves_target_delta_for_short_dated_low_iv_option():
+    # Regression test: a fixed 1%-of-spot strike step was far too coarse for a
+    # short-dated (weekly), low-IV option — delta could jump straight past a
+    # +/-0.03 selection tolerance around a 0.20 target between two adjacent
+    # strikes, making every ETF Premium Strategy entry silently fail. The grid
+    # must be fine enough near the money to find a ~0.20-delta strike here.
+    from gateway.chain_parser import select_by_delta
+
+    df = data_loader.model_chain_snapshot(
+        "SPY", quote_date="2024-05-06", expiration="2024-05-17", spot=414.08, iv=0.11,
+    )
+    call = select_by_delta(df, target_delta=0.20, side="CALL", tolerance=0.03)
+    put = select_by_delta(df, target_delta=0.20, side="PUT", tolerance=0.03)
+    assert call is not None
+    assert put is not None
+
+
 # -- HistoricalDataSource ---------------------------------------------------------
 
 

@@ -164,13 +164,17 @@ class EarningsPremiumStrategy:
         if call_row is None or put_row is None:
             return None
 
-        for row in (call_row, put_row):
-            oi = row.get("open_interest")
-            vol = row.get("volume")
-            if oi is None or oi < config.EARNINGS_MIN_OPEN_INTEREST:
-                return None
-            if vol is None or vol < config.EARNINGS_MIN_VOLUME:
-                return None
+        # See strategies/etf_premium.py's identical guard: a Black-Scholes MODELED
+        # chain has no real open interest/volume to gate on, so the liquidity
+        # filter only applies to real (HISTORICAL/live) quotes.
+        if str(call_row.get("source")) != "MODELED":
+            for row in (call_row, put_row):
+                oi = row.get("open_interest")
+                vol = row.get("volume")
+                if oi is None or oi < config.EARNINGS_MIN_OPEN_INTEREST:
+                    return None
+                if vol is None or vol < config.EARNINGS_MIN_VOLUME:
+                    return None
 
         legs = [
             Leg(call_put="CALL", side="SHORT", strike=float(call_row["strike"]), qty=1),

@@ -77,8 +77,10 @@ GATEWAY_QUOTA_MAX_REQUESTS = 60
 BACKTEST_DATA_CACHE_DIR = "backtest/_cache"
 BACKTEST_SLIPPAGE_PCT = 0.02  # fraction of mid paid/given up on every simulated fill
 BACKTEST_SYNTHETIC_SPREAD_PCT = 0.05  # synthetic bid/ask spread applied around a MODELED mid
-BACKTEST_MODELED_STRIKE_STEP_PCT = 0.01  # spacing between modeled strikes, as a fraction of spot
-BACKTEST_MODELED_STRIKE_RANGE_PCT = 0.50  # modeled strikes span spot * (1 +/- this)
+BACKTEST_MODELED_STRIKE_STEP_PCT = 0.01  # fallback spacing (fraction of spot) when iv/dte can't size a grid
+BACKTEST_MODELED_STRIKE_RANGE_PCT = 0.50  # fallback range: spot * (1 +/- this)
+BACKTEST_MODELED_STRIKES_PER_STDEV = 20  # strike grid resolution, scaled to the option's own 1-stdev move
+BACKTEST_MODELED_STDEV_RANGE = 3.0  # modeled strikes span spot +/- this many 1-stdev moves
 BACKTEST_RISK_FREE_RATE = 0.0
 BACKTEST_DIVIDEND_YIELD = 0.0
 

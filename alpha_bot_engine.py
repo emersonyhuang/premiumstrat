@@ -78,6 +78,7 @@ def cmd_screen(args) -> int:
 
 def cmd_backtest_etf(args) -> int:
     from backtest.engine import BacktestEngine
+    from risk.friday_roll import EtfPremiumWithRoll
     from strategies.etf_premium import EtfPremiumStrategy
 
     if not config.ETF_BASKET:
@@ -88,8 +89,12 @@ def cmd_backtest_etf(args) -> int:
     with TradeLogger() as logger:
         engine = BacktestEngine(ds, logger, starting_net_liq=args.starting_net_liq)
         strategy = EtfPremiumStrategy(ds)
+        # A multi-day backtest must roll expiring positions itself each day (a
+        # real deployment instead runs `paper roll-friday` on a schedule) — see
+        # EtfPremiumWithRoll's docstring.
+        runner = EtfPremiumWithRoll(strategy, mode="backtest")
         trading_days = list(pd.bdate_range(args.start, args.end))
-        summary = engine.run(strategy, trading_days)
+        summary = engine.run(runner, trading_days)
 
     print("ETF Premium backtest complete.")
     _print_report(summary)

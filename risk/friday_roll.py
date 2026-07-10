@@ -182,3 +182,28 @@ def run_friday_roll(engine, strategy: EtfPremiumStrategy, as_of_date, mode: str 
         )
 
     return results
+
+
+class EtfPremiumWithRoll:
+    """
+    Composes EtfPremiumStrategy's entry logic with the Friday roll/assignment-
+    avoidance cycle into a single on_bar hook. etf_premium.py only ever opens a
+    *new* position for a ticker with no open position; without this composition,
+    a multi-day backtest run would enter one strangle per ticker and then never
+    trade that ticker again, since nothing else would ever close the expiring
+    position. Real scheduled deployments call these two pieces separately (see
+    `paper etf run` vs `paper roll-friday` in alpha_bot_engine.py) since a
+    scheduler — not a day-stepping loop — decides when Friday close happens;
+    this wrapper exists for callers (chiefly backtest/engine.py) that step
+    through many trading days in one run and need both handled automatically,
+    every day, in the correct order (roll first, to free margin/rotation slots
+    before that day's fresh entry scan).
+    """
+
+    def __init__(self, strategy: EtfPremiumStrategy, mode: str | None = None):
+        self.strategy = strategy
+        self.mode = mode
+
+    def on_bar(self, engine, as_of_date) -> None:
+        run_friday_roll(engine, self.strategy, as_of_date, mode=self.mode or config.MODE)
+        self.strategy.on_bar(engine, as_of_date)
