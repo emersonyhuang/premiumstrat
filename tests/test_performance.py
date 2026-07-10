@@ -1,0 +1,116 @@
+"""
+Educational/operational tool only. Not financial advice. Past strategy descriptions
+are not guarantees of future performance.
+"""
+import numpy as np
+import pandas as pd
+import pytest
+
+from journal import performance
+from journal.trade_logger import TradeLogger
+
+
+@pytest.fixture
+def logger(tmp_path):
+    tl = TradeLogger(db_path=tmp_path / "trades.sqlite3")
+    yield tl
+    tl.close()
+
+
+def _add_closed_trade(logger, trade_id, entry_ts, exit_ts, realized_pnl, credit_received=800.0, underlying="SPY", mode="backtest"):
+    logger.record_entry(
+        trade_id=trade_id, strategy="etf_premium", underlying=underlying, structure="short_strangle",
+        entry_ts=entry_ts, expiration="2025-01-08", strikes=[480, 520], entry_iv=0.20, entry_delta=0.20,
+        credit_received=credit_received, mode=mode,
+    )
+    logger.record_exit(trade_id=trade_id, exit_ts=exit_ts, exit_price=50.0, exit_reason="expired", realized_pnl=realized_pnl)
+
+
+def test_compute_avg_pnl_per_trade(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0)
+    _add_closed_trade(logger, "t2", "2025-01-08T00:00:00", "2025-01-15T00:00:00", -20.0)
+    trades = logger.get_trades(mode="backtest")
+    assert performance.compute_avg_pnl_per_trade(trades) == pytest.approx(40.0)
+
+
+def test_compute_strategy_market_correlation_none_without_price_series(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0)
+    trades = logger.get_trades(mode="backtest")
+    assert np.isnan(performance.compute_strategy_market_correlation(trades, None))
+
+
+def test_compute_strategy_market_correlation_positive_when_pnl_tracks_market_up(logger):
+    _add_closed_trade(logger, "t1", "2025-01-02T00:00:00", "2025-01-03T00:00:00", 100.0)  # market up trade 1
+    _add_closed_trade(logger, "t2", "2025-01-06T00:00:00", "2025-01-07T00:00:00", -100.0)  # market down trade 2
+    trades = logger.get_trades(mode="backtest")
+
+    dates = pd.bdate_range("2025-01-02", "2025-01-07")  # Thu, Fri, Mon, Tue (weekend skipped)
+    # market rises Thu->Fri (trade1's window), falls Mon->Tue (trade2's window)
+    prices = pd.Series([100, 110, 110, 90], index=dates)
+
+    corr = performance.compute_strategy_market_correlation(trades, prices)
+    assert corr > 0.9
+
+
+def test_compute_strategy_market_correlation_nan_with_insufficient_overlap(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-02T00:00:00", 100.0)
+    trades = logger.get_trades(mode="backtest")
+    prices = pd.Series([100], index=[pd.Timestamp("2025-01-01")])  # single point, no return computable
+    assert np.isnan(performance.compute_strategy_market_correlation(trades, prices))
+
+
+def test_compute_portfolio_greeks_exposure_nets_short_and_long():
+    legs = [
+        {"side": "SHORT", "qty": 1, "delta": 0.20, "gamma": 0.01, "theta": -0.03, "vega": 0.05},
+        {"side": "SHORT", "qty": 1, "delta": -0.20, "gamma": 0.01, "theta": -0.02, "vega": 0.04},
+        {"side": "LONG", "qty": 2, "delta": 0.50, "gamma": 0.02, "theta": -0.05, "vega": 0.10},
+    ]
+    totals = performance.compute_portfolio_greeks_exposure(legs)
+    expected_delta = -0.20 + 0.20 + 2 * 0.50
+    assert totals["delta"] == pytest.approx(expected_delta)
+
+
+def test_compute_portfolio_greeks_exposure_empty_list():
+    totals = performance.compute_portfolio_greeks_exposure([])
+    assert totals == {"delta": 0.0, "gamma": 0.0, "theta": 0.0, "vega": 0.0}
+
+
+def test_generate_performance_report_basic_fields(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0)
+    _add_closed_trade(logger, "t2", "2025-01-08T00:00:00", "2025-01-15T00:00:00", -50.0)
+
+    report = performance.generate_performance_report(logger, mode="backtest")
+    assert report["trade_count"] == 2
+    assert report["closed_trade_count"] == 2
+    assert report["win_rate"] == pytest.approx(0.5)
+    assert report["avg_pnl_per_trade"] == pytest.approx(25.0)
+    assert report["portfolio_greeks_exposure"] is None  # no leg_snapshots supplied
+
+
+def test_generate_performance_report_filters_by_mode(logger):
+    _add_closed_trade(logger, "bt1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0, mode="backtest")
+    _add_closed_trade(logger, "pp1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0, mode="paper")
+
+    bt = performance.generate_performance_report(logger, mode="backtest")
+    pp = performance.generate_performance_report(logger, mode="paper")
+    assert bt["trade_count"] == 1
+    assert pp["trade_count"] == 1
+
+
+def test_generate_performance_report_filters_by_date_range(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0)
+    _add_closed_trade(logger, "t2", "2025-06-01T00:00:00", "2025-06-08T00:00:00", 100.0)
+
+    report = performance.generate_performance_report(logger, mode="backtest", start="2025-05-01", end="2025-12-31")
+    assert report["trade_count"] == 1
+
+
+def test_export_report_csv_flattens_nested_dicts(tmp_path, logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0)
+    report = performance.generate_performance_report(logger, mode="backtest")
+    out_path = tmp_path / "report.csv"
+    performance.export_report_csv(report, out_path)
+
+    content = out_path.read_text()
+    assert "pnl_distribution.mean" in content
+    assert "win_rate" in content
