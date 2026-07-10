@@ -119,6 +119,10 @@ class MoomooClient:
         self._rate_limiter = RateLimiter()
         self._unlocked = False
 
+    @property
+    def is_unlocked(self) -> bool:
+        return self._unlocked
+
     # -- lifecycle --------------------------------------------------------
 
     def connect_quote(self):
@@ -259,6 +263,12 @@ class MoomooClient:
         if ret != RET_OK:
             raise GatewayError(f"modify_order failed: {data}")
         return data
+
+    def cancel_order(self, order_id: str, qty: float, price: float):
+        """Convenience wrapper: modify_order with ModifyOrderOp.CANCEL."""
+        from moomoo import ModifyOrderOp
+
+        return self.modify_order(order_id=order_id, modify_order_op=ModifyOrderOp.CANCEL, qty=qty, price=price)
 
     @retry_with_backoff()
     def order_list_query(self, code: str = "", status_filter_list=None):

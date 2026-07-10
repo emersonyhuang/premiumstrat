@@ -61,7 +61,15 @@ class FakeTradeCtx:
 
         assert trd_env == moomoo.TrdEnv.SIMULATE
         self.placed_orders.append((price, qty, code, trd_side, order_type, trd_env))
-        return moomoo.RET_OK, {"order_id": "sim-1"}
+        return moomoo.RET_OK, "sim-1"  # real SDK returns a plain order_id string
+
+    def modify_order(self, modify_order_op, order_id, qty, price, trd_env):
+        import moomoo
+
+        assert trd_env == moomoo.TrdEnv.SIMULATE
+        self.modify_calls = getattr(self, "modify_calls", [])
+        self.modify_calls.append((modify_order_op, order_id, qty, price))
+        return moomoo.RET_OK, "modified"
 
     def close(self):
         self.closed = True
@@ -121,9 +129,22 @@ def test_paper_mode_place_order_routes_to_simulate_env():
     client = MoomooClient(mode="paper")
     client.unlock_trade()
     result = client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", trd_side="SELL")
-    assert result["order_id"] == "sim-1"
+    assert result == "sim-1"
     trade_ctx = client._trade_ctx
     assert trade_ctx.placed_orders[0][5] == moomoo.TrdEnv.SIMULATE
+
+
+def test_cancel_order_uses_modify_order_op_cancel():
+    import moomoo
+
+    client = MoomooClient(mode="paper")
+    client.unlock_trade()
+    client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", trd_side="SELL")
+    client.cancel_order(order_id="sim-1", qty=1, price=1.0)
+
+    trade_ctx = client._trade_ctx
+    assert trade_ctx.modify_calls[0][0] == moomoo.ModifyOrderOp.CANCEL
+    assert trade_ctx.modify_calls[0][1] == "sim-1"
 
 
 def test_no_code_path_constructs_real_trade_env():
