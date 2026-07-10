@@ -37,6 +37,12 @@ def _expensive_proposal(trade_id="t1"):
     )
 
 
+def test_fill_leg_applies_simulated_slippage(logger):
+    engine = BacktestEngine(DummyDataSource(), logger, starting_net_liq=1_000_000.0)
+    sell_price = engine.fill_leg(10.0, "SELL")
+    assert sell_price < 10.0
+
+
 def test_enter_trade_approved_updates_journal_and_portfolio_risk(logger):
     engine = BacktestEngine(DummyDataSource(), logger, starting_net_liq=1_000_000.0)
     trade_id = engine.enter_trade(_cheap_proposal(), entry_ts="2025-01-01T00:00:00", strategy_name="etf_premium", expiration="2025-01-08", entry_iv=0.18, entry_delta=0.20)

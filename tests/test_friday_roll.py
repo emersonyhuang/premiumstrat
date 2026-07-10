@@ -1,0 +1,198 @@
+"""
+Educational/operational tool only. Not financial advice. Past strategy descriptions
+are not guarantees of future performance.
+"""
+import numpy as np
+import pandas as pd
+import pytest
+
+import config
+from backtest.engine import BacktestEngine
+from gateway.chain_parser import CHAIN_COLUMNS
+from journal.trade_logger import TradeLogger
+from risk import friday_roll
+from strategies.etf_premium import EtfPremiumStrategy
+
+
+@pytest.fixture
+def logger(tmp_path):
+    tl = TradeLogger(db_path=tmp_path / "trades.sqlite3")
+    yield tl
+    tl.close()
+
+
+def _chain_row(strike, call_put, delta, mid=2.0, oi=500, vol=100, dte=7):
+    spread = mid * 0.02
+    return {
+        "code": f"FAKE.{call_put}.{strike}", "strike": strike, "call_put": call_put,
+        "bid": round(mid - spread, 2), "ask": round(mid + spread, 2), "mid": mid, "last": mid,
+        "iv": 0.18, "delta": delta, "gamma": 0.01, "theta": -0.02, "vega": 0.05,
+        "open_interest": oi, "volume": vol, "dte": dte,
+    }
+
+
+def _standard_chain():
+    rows = [_chain_row(520.0, "CALL", 0.20), _chain_row(480.0, "PUT", -0.20)]
+    return pd.DataFrame(rows, columns=CHAIN_COLUMNS)
+
+
+class FakeDataSource:
+    def __init__(self, price_series, iv_series, chain, spot_override=None):
+        self.price_series = price_series
+        self.iv_series = iv_series
+        self.chain = chain
+        self.spot_override = spot_override or {}
+
+    def get_price_series(self, ticker):
+        return self.price_series[ticker]
+
+    def get_iv_series(self, ticker):
+        return self.iv_series[ticker]
+
+    def get_spot(self, ticker, quote_date):
+        if quote_date in self.spot_override:
+            return self.spot_override[quote_date]
+        s = self.price_series[ticker]
+        s = s[s.index <= pd.Timestamp(quote_date)]
+        return float(s.iloc[-1])
+
+    def get_chain(self, ticker, expiration, quote_date, strikes=None):
+        return self.chain
+
+
+def _price_series(n, start_price=500.0, daily_sigma=0.003, seed=1, start="2024-01-02"):
+    rng = np.random.default_rng(seed)
+    log_rets = rng.normal(0.0, daily_sigma, n)
+    prices = start_price * np.exp(np.cumsum(log_rets))
+    return pd.Series(prices, index=pd.bdate_range(start=start, periods=n))
+
+
+def _flat_iv(n, level=0.20, start="2024-01-02"):
+    return pd.Series(level, index=pd.bdate_range(start=start, periods=n))
+
+
+# -- evaluate_expiring_strangle ---------------------------------------------------
+
+
+def test_evaluate_expiring_strangle_expires_when_comfortably_between_strikes():
+    assert friday_roll.evaluate_expiring_strangle(500.0, call_strike=520.0, put_strike=480.0) == "expire"
+
+
+def test_evaluate_expiring_strangle_closes_call_when_at_risk():
+    # buffer_pct default 0.01 -> call at risk once spot >= 520*(0.99) = 514.8
+    assert friday_roll.evaluate_expiring_strangle(516.0, call_strike=520.0, put_strike=480.0) == "close_call"
+
+
+def test_evaluate_expiring_strangle_closes_put_when_at_risk():
+    assert friday_roll.evaluate_expiring_strangle(484.0, call_strike=520.0, put_strike=480.0) == "close_put"
+
+
+def test_evaluate_expiring_strangle_closes_both_when_strikes_are_tight():
+    # a degenerate/tight strangle where spot sits within buffer of both strikes at once
+    assert friday_roll.evaluate_expiring_strangle(500.0, call_strike=501.0, put_strike=499.0) == "close_both"
+
+
+# -- close_expiring_position -----------------------------------------------------
+
+
+def test_close_expiring_position_worthless_keeps_full_credit(monkeypatch, logger):
+    monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    as_of = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", as_of)
+    state = strategy.state["SPY"]
+    credit = state.proposal.credit_received
+
+    realized_pnl = friday_roll.close_expiring_position(engine, state, "expire", spot=500.0, as_of_date=as_of)
+
+    assert realized_pnl == pytest.approx(credit)  # both legs expire worthless -> keep the full credit
+    trades = logger.get_trades(mode="backtest")
+    assert trades.iloc[0]["exit_reason"] == "expired"
+
+
+def test_close_expiring_position_close_call_pays_intrinsic_value(monkeypatch, logger):
+    monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    as_of = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", as_of)
+    state = strategy.state["SPY"]
+    credit = state.proposal.credit_received
+
+    # spot breaches the 520 short call by $10
+    realized_pnl = friday_roll.close_expiring_position(engine, state, "close_call", spot=530.0, as_of_date=as_of)
+
+    # buying back the call costs ~ intrinsic ($10) * 100 plus slippage; the put still expires worthless
+    assert realized_pnl < credit
+    assert realized_pnl == pytest.approx(credit - 10.0 * 100 * (1 + config.BACKTEST_SLIPPAGE_PCT), rel=0.01)
+
+
+# -- run_friday_roll integration --------------------------------------------------
+
+
+def test_run_friday_roll_closes_and_reenters_when_still_qualified(monkeypatch, logger):
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
+    prices = {"SPY": _price_series(300, daily_sigma=0.003)}
+    ivs = {"SPY": _flat_iv(300, level=0.20)}
+    ivs["SPY"].iloc[200:] = 0.10  # keeps current IV percentile low so it still qualifies on requalification
+
+    entry_date = prices["SPY"].index[250]
+    expiration_date = prices["SPY"].index[257].date()  # a week later, treated as the expiration
+    # Pin spot at both evaluation dates so it lines up with the static chain's
+    # hardcoded 480/520 strikes, regardless of the (otherwise realistic, noisy)
+    # price path used to drive the VRP screen's realized-vol calculation.
+    spot_override = {entry_date.date(): 500.0, expiration_date: 500.0}
+    ds = FakeDataSource(prices, ivs, _standard_chain(), spot_override=spot_override)
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    strategy.enter_position(engine, "SPY", entry_date)
+    strategy.state["SPY"].expiration = expiration_date  # force this position to "expire" on our test date
+    strategy.state["SPY"].rotation_count = 0
+
+    results = friday_roll.run_friday_roll(engine, strategy, expiration_date, mode="backtest")
+
+    assert len(results) == 1
+    assert results[0]["ticker"] == "SPY"
+    assert results[0]["decision"] == "expire"
+
+    trades = logger.get_trades(mode="backtest")
+    assert len(trades) == 2  # original position closed, new one opened
+    assert trades.iloc[0]["exit_reason"] == "expired"
+    assert strategy.state["SPY"].open_trade_id is not None  # reentered
+
+    decisions = logger.get_decisions()
+    assert "margin_sequencing" in set(decisions["decision_type"])
+
+
+def test_run_friday_roll_rotates_out_when_disqualified_at_rotation_limit(monkeypatch, logger):
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
+    prices = {"SPY": _price_series(300, daily_sigma=0.05)}  # loud realized vol -> negative VRP
+    ivs = {"SPY": _flat_iv(300, level=0.08)}  # IV well below realized vol -> fails VRP screen
+
+    entry_date = prices["SPY"].index[250]
+    expiration_date = prices["SPY"].index[257].date()
+    spot_override = {entry_date.date(): 500.0, expiration_date: 500.0}
+    ds = FakeDataSource(prices, ivs, _standard_chain(), spot_override=spot_override)
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    strategy.enter_position(engine, "SPY", entry_date)
+    strategy.state["SPY"].expiration = expiration_date
+    strategy.state["SPY"].rotation_count = config.ETF_ROTATION_WEEKS - 1  # this roll would hit the cap
+
+    results = friday_roll.run_friday_roll(engine, strategy, expiration_date, mode="backtest")
+
+    assert results[0]["reentered_trade_id"] is None
+    assert strategy.state["SPY"].open_trade_id is None  # rotated out, not reentered

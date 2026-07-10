@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import config
+from backtest import fills
 from journal.trade_logger import TradeLogger
 from risk import bankroll
 from risk.bankroll import TradeProposal
@@ -64,6 +65,18 @@ class BacktestEngine:
                 break
             strategy.on_bar(self, as_of_date)
         return self.summary()
+
+    # -- execution, shared with strategy modules --------------------------------
+
+    def fill_leg(self, mid_price: float, side: str) -> float:
+        """
+        Strategy-facing fill primitive. In backtest mode this is a simulated fill
+        (backtest/fills.py); the paper-mode engine (execution/order_router.py)
+        implements the same method signature against the live gateway, so
+        strategy code calls `engine.fill_leg(...)` without knowing which mode
+        it's running under.
+        """
+        return fills.simulate_fill(mid_price, side)
 
     # -- trade lifecycle, shared with strategy modules -------------------------
 
