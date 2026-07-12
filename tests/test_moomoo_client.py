@@ -97,10 +97,17 @@ class FakeTradeCtx:
 def patch_moomoo(monkeypatch):
     import moomoo
 
+    from gateway import moomoo_client
+
     monkeypatch.setattr(moomoo, "OpenQuoteContext", FakeQuoteCtx)
     monkeypatch.setattr(moomoo, "OpenSecTradeContext", FakeTradeCtx)
     monkeypatch.setenv("MOOMOO_UNLOCK_PWD_MD5", "deadbeef")
+    # The dangling-connection registry is a process-wide global; make sure one
+    # test's leftover (intentionally undangling-cleaned-up) client can never
+    # bleed into another test's assertions.
+    moomoo_client._open_clients.clear()
     yield
+    moomoo_client._open_clients.clear()
 
 
 def test_get_market_snapshot_returns_data():
@@ -254,3 +261,59 @@ def test_get_market_snapshot_wraps_persistent_failure_as_gateway_error(monkeypat
     client = MoomooClient(mode="backtest")
     with pytest.raises(GatewayError):
         client.get_market_snapshot(["US.SPY250718C500000"])
+
+
+# -- dangling-connection registry ------------------------------------------------
+
+
+def test_client_with_no_connection_opened_is_never_registered():
+    from gateway import moomoo_client
+
+    MoomooClient(mode="backtest")  # constructed but never actually connects
+    assert len(moomoo_client._open_clients) == 0
+
+
+def test_connecting_quote_registers_client_as_open():
+    from gateway import moomoo_client
+
+    client = MoomooClient(mode="backtest")
+    client.get_market_snapshot(["US.SPY250718C500000"])  # triggers connect_quote()
+    assert client in moomoo_client._open_clients
+
+
+def test_close_deregisters_client():
+    from gateway import moomoo_client
+
+    client = MoomooClient(mode="backtest")
+    client.get_market_snapshot(["US.SPY250718C500000"])
+    client.close()
+    assert client not in moomoo_client._open_clients
+
+
+def test_close_dangling_connections_closes_and_clears_leftover_clients():
+    from gateway.moomoo_client import close_dangling_connections
+
+    leftover = MoomooClient(mode="backtest")
+    leftover.get_market_snapshot(["US.SPY250718C500000"])  # opens a connection, never closed by the caller
+    assert leftover._quote_ctx is not None
+
+    closed_count = close_dangling_connections()
+
+    assert closed_count == 1
+    assert leftover._quote_ctx is None  # close() ran
+
+
+def test_close_dangling_connections_is_a_no_op_when_nothing_is_open():
+    from gateway.moomoo_client import close_dangling_connections
+
+    assert close_dangling_connections() == 0
+
+
+def test_close_dangling_connections_does_not_reclose_a_properly_closed_client():
+    from gateway.moomoo_client import close_dangling_connections
+
+    client = MoomooClient(mode="backtest")
+    client.get_market_snapshot(["US.SPY250718C500000"])
+    client.close()  # well-behaved caller already cleaned up
+
+    assert close_dangling_connections() == 0  # nothing left dangling to close

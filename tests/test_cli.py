@@ -114,6 +114,110 @@ def test_cmd_download_data_end_to_end_against_mocked_gateway(tmp_path, monkeypat
     assert not (tmp_path / "backtest" / "_cache" / "iv" / "XLE.csv").exists()
 
 
+def test_cmd_download_data_closes_dangling_connection_from_a_previous_call_first(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    monkeypatch.setenv("MOOMOO_UNLOCK_PWD_MD5", "unused")
+
+    import moomoo
+    from gateway import moomoo_client
+    from gateway.moomoo_client import MoomooClient
+
+    class FakeQuoteCtx:
+        def __init__(self, host=None, port=None):
+            pass
+
+        def get_market_snapshot(self, codes):
+            return moomoo.RET_OK, [{"code": c, "last_price": 100.0} for c in codes]
+
+        def request_history_kline(self, code, start=None, end=None, ktype=None, autype=None, max_count=None, page_req_key=None):
+            df = pd.DataFrame({"code": [code], "time_key": ["2024-01-02"], "close": [470.0]})
+            return moomoo.RET_OK, df, None
+
+        def get_history_kl_quota(self, get_detail=False):
+            return moomoo.RET_OK, (1, 999, [])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(moomoo, "OpenQuoteContext", FakeQuoteCtx)
+
+    # Simulate a prior call in this process that opened a connection and never
+    # closed it (crash, bug, whatever) — it must be there before this command runs...
+    leftover = MoomooClient(mode="backtest")
+    leftover.get_market_snapshot(["US.SPY"])
+    assert leftover in moomoo_client._open_clients
+
+    result = alpha_bot_engine.cmd_download_data(argparse_ns(start="2024-01-01", end="2024-01-05"))
+
+    assert result == 0
+    assert "Closed 1 dangling Moomoo connection" in capsys.readouterr().out
+    assert leftover not in moomoo_client._open_clients  # the leftover got closed, not just ignored
+
+
+# -- paper commands always close their connection ----------------------------------
+
+
+def _patch_paper_quote_ctx(monkeypatch):
+    import moomoo
+
+    class FakeQuoteCtx:
+        def __init__(self, host=None, port=None):
+            pass
+
+        def get_market_snapshot(self, codes):
+            return moomoo.RET_OK, [{"code": c, "last_price": 100.0} for c in codes]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(moomoo, "OpenQuoteContext", FakeQuoteCtx)
+
+
+def test_cmd_paper_etf_run_closes_client_even_when_strategy_raises(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    monkeypatch.setenv("MOOMOO_UNLOCK_PWD_MD5", "unused")
+    _patch_paper_quote_ctx(monkeypatch)
+
+    from gateway import moomoo_client
+    from strategies.etf_premium import EtfPremiumStrategy
+
+    def boom(self, engine, as_of_date):
+        engine.client.get_market_snapshot(["US.SPY"])  # actually opens a connection first
+        raise RuntimeError("simulated strategy failure")
+
+    monkeypatch.setattr(EtfPremiumStrategy, "on_bar", boom)
+
+    with pytest.raises(RuntimeError):
+        alpha_bot_engine.cmd_paper_etf_run(argparse_ns(starting_net_liq=1_000_000.0))
+
+    assert len(moomoo_client._open_clients) == 0  # close() ran despite the exception
+
+
+def test_cmd_paper_roll_friday_closes_client_even_when_it_raises(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    monkeypatch.setenv("MOOMOO_UNLOCK_PWD_MD5", "unused")
+    _patch_paper_quote_ctx(monkeypatch)
+
+    from gateway import moomoo_client
+
+    def boom(engine, strategy, as_of_date, mode=None):
+        engine.client.get_market_snapshot(["US.SPY"])
+        raise RuntimeError("simulated roll failure")
+
+    # cmd_paper_roll_friday does `from risk.friday_roll import run_friday_roll`
+    # inside the function body, so patching the module attribute is picked up
+    # at call time.
+    monkeypatch.setattr("risk.friday_roll.run_friday_roll", boom)
+
+    with pytest.raises(RuntimeError):
+        alpha_bot_engine.cmd_paper_roll_friday(argparse_ns(starting_net_liq=1_000_000.0))
+
+    assert len(moomoo_client._open_clients) == 0
+
+
 # -- cmd_screen guard rails -----------------------------------------------------------
 
 

@@ -100,6 +100,31 @@ class RateLimiter:
             self._calls.popleft()
 
 
+# Process-wide registry of MoomooClient instances that currently hold a live
+# quote and/or trade connection. Populated in connect_quote()/connect_trade(),
+# cleared in close(). This lets close_dangling_connections() find and close
+# anything left open by a call site that didn't reach its own close() (a bug,
+# a crash, or a REPL/test session that built clients without cleaning up) —
+# OpenD only allows a limited number of concurrent connections ("device
+# slots"), so leftover open connections can block a fresh one from logging in.
+_open_clients: set["MoomooClient"] = set()
+
+
+def close_dangling_connections() -> int:
+    """
+    Closes every MoomooClient in this process that still has a live
+    connection open, then clears them from the registry. Returns how many were
+    closed. Call this immediately before opening a fresh, single connection in
+    a routine that needs sole ownership of the OpenD connection slot (e.g.
+    alpha_bot_engine.py's download-data and paper subcommands) — it guards
+    against a prior call in the same process leaving a dangling session open.
+    """
+    dangling = list(_open_clients)
+    for client in dangling:
+        client.close()
+    return len(dangling)
+
+
 class MoomooClient:
     """
     Wraps OpenQuoteContext (market data) and, in paper mode only, an OpenSecTradeContext
@@ -131,6 +156,7 @@ class MoomooClient:
         from moomoo import OpenQuoteContext
 
         self._quote_ctx = OpenQuoteContext(host=self.host, port=self.port)
+        _open_clients.add(self)
         return self._quote_ctx
 
     def connect_trade(self):
@@ -144,6 +170,7 @@ class MoomooClient:
         from moomoo import OpenSecTradeContext, TrdMarket
 
         self._trade_ctx = OpenSecTradeContext(filter_trdmarket=TrdMarket.US, host=self.host, port=self.port)
+        _open_clients.add(self)
         return self._trade_ctx
 
     def close(self) -> None:
@@ -153,6 +180,7 @@ class MoomooClient:
         if self._trade_ctx is not None:
             self._trade_ctx.close()
             self._trade_ctx = None
+        _open_clients.discard(self)
 
     def __enter__(self) -> "MoomooClient":
         return self

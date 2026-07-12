@@ -29,8 +29,21 @@ def _build_backtest_data_source():
 
 
 def _build_paper_client_and_data_source():
+    """
+    Single entry point every `paper` subcommand uses to open its Moomoo
+    connection. Closes any connection left dangling by a previous call in this
+    process (e.g. a prior invocation that crashed before reaching its own
+    close()) before opening a fresh one — OpenD only allows a limited number of
+    concurrent connections, so leftover open ones can block a new login.
+    Callers own the returned client's lifecycle and must close it themselves
+    (see the try/finally in each cmd_paper_* function below).
+    """
     from gateway.live_data_source import LiveDataSource
-    from gateway.moomoo_client import MoomooClient
+    from gateway.moomoo_client import MoomooClient, close_dangling_connections
+
+    closed = close_dangling_connections()
+    if closed:
+        print(f"Closed {closed} dangling Moomoo connection(s) from a previous run before starting.")
 
     client = MoomooClient(mode="paper")
     return client, LiveDataSource(client)
@@ -60,14 +73,23 @@ def _print_report(report: dict) -> None:
 
 def cmd_download_data(args) -> int:
     from backtest.data_loader import download_backtest_data
-    from gateway.moomoo_client import MoomooClient
+    from gateway.moomoo_client import MoomooClient, close_dangling_connections
 
     if not config.ETF_BASKET:
         print("config.ETF_BASKET is empty — nothing to download.")
         return 1
 
+    # Close out anything left open by a previous call in this process before
+    # opening our own connection — this routine needs sole ownership of a
+    # single, unified connection to OpenD's limited concurrent-connection pool.
+    closed = close_dangling_connections()
+    if closed:
+        print(f"Closed {closed} dangling Moomoo connection(s) from a previous run before starting.")
+
     # Quote-only: request_history_kline/get_history_kl_quota have no mode gate,
-    # and a trade context is never constructed here regardless of MODE.
+    # and a trade context is never constructed here regardless of MODE. A
+    # single MoomooClient/OpenQuoteContext is opened once and reused for every
+    # ticker in the batch (see MoomooClient.connect_quote's memoization).
     client = MoomooClient(mode="backtest")
     try:
         results = download_backtest_data(client, config.ETF_BASKET, args.start, args.end)
@@ -100,11 +122,20 @@ def cmd_screen(args) -> int:
         print("config.ETF_BASKET is empty — populate it with your own ETF universe first.")
         return 1
 
-    ds = _build_backtest_data_source() if config.MODE == "backtest" else _build_paper_client_and_data_source()[1]
-    price_data = {t: ds.get_price_series(t) for t in config.ETF_BASKET}
-    iv_data = {t: ds.get_iv_series(t) for t in config.ETF_BASKET}
-    watchlist = vrp_screen.run_screen(price_data, iv_data, as_of_date=args.as_of)
-    _print_table(watchlist)
+    client = None
+    if config.MODE == "backtest":
+        ds = _build_backtest_data_source()
+    else:
+        client, ds = _build_paper_client_and_data_source()
+
+    try:
+        price_data = {t: ds.get_price_series(t) for t in config.ETF_BASKET}
+        iv_data = {t: ds.get_iv_series(t) for t in config.ETF_BASKET}
+        watchlist = vrp_screen.run_screen(price_data, iv_data, as_of_date=args.as_of)
+        _print_table(watchlist)
+    finally:
+        if client is not None:
+            client.close()
     return 0
 
 
@@ -202,10 +233,13 @@ def cmd_paper_etf_run(args) -> int:
         return 1
 
     client, ds = _build_paper_client_and_data_source()
-    with TradeLogger() as logger:
-        engine = PaperEngine(client, logger, starting_net_liq=args.starting_net_liq)
-        strategy = EtfPremiumStrategy(ds)
-        strategy.on_bar(engine, date.today())
+    try:
+        with TradeLogger() as logger:
+            engine = PaperEngine(client, logger, starting_net_liq=args.starting_net_liq)
+            strategy = EtfPremiumStrategy(ds)
+            strategy.on_bar(engine, date.today())
+    finally:
+        client.close()
     print("Paper ETF Premium cycle complete (routed to TrdEnv.SIMULATE).")
     return 0
 
@@ -218,10 +252,13 @@ def cmd_paper_earnings_run(args) -> int:
 
     calendar = StubEarningsCalendarProvider(_load_earnings_calendar_csv(args.calendar_csv))
     client, ds = _build_paper_client_and_data_source()
-    with TradeLogger() as logger:
-        engine = PaperEngine(client, logger, starting_net_liq=args.starting_net_liq)
-        strategy = EarningsPremiumStrategy(ds, calendar)
-        strategy.on_bar(engine, date.today())
+    try:
+        with TradeLogger() as logger:
+            engine = PaperEngine(client, logger, starting_net_liq=args.starting_net_liq)
+            strategy = EarningsPremiumStrategy(ds, calendar)
+            strategy.on_bar(engine, date.today())
+    finally:
+        client.close()
     print("Paper Earnings Premium cycle complete (routed to TrdEnv.SIMULATE).")
     return 0
 
@@ -234,10 +271,13 @@ def cmd_paper_roll_friday(args) -> int:
     from strategies.etf_premium import EtfPremiumStrategy
 
     client, ds = _build_paper_client_and_data_source()
-    with TradeLogger() as logger:
-        engine = PaperEngine(client, logger, starting_net_liq=args.starting_net_liq)
-        strategy = EtfPremiumStrategy(ds)
-        results = run_friday_roll(engine, strategy, date.today(), mode="paper")
+    try:
+        with TradeLogger() as logger:
+            engine = PaperEngine(client, logger, starting_net_liq=args.starting_net_liq)
+            strategy = EtfPremiumStrategy(ds)
+            results = run_friday_roll(engine, strategy, date.today(), mode="paper")
+    finally:
+        client.close()
     print(f"Friday roll complete: {results}")
     return 0
 
