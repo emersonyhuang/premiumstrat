@@ -78,15 +78,18 @@ def test_cmd_download_data_end_to_end_against_mocked_gateway(tmp_path, monkeypat
 
     import moomoo
 
+    requested_codes = []
+
     class FakeQuoteCtx:
         def __init__(self, host=None, port=None):
             pass
 
         def request_history_kline(self, code, start=None, end=None, ktype=None, autype=None, max_count=None, page_req_key=None):
+            requested_codes.append(code)
             if code == "US.VIX":
                 df = pd.DataFrame({"code": ["US.VIX"], "time_key": ["2024-01-02"], "close": [14.0]})
-            elif code == "XLE":
-                df = pd.DataFrame({"code": ["XLE"], "time_key": ["2024-01-02"], "close": [85.0]})
+            elif code == "US.XLE":
+                df = pd.DataFrame({"code": ["US.XLE"], "time_key": ["2024-01-02"], "close": [85.0]})
             else:
                 df = pd.DataFrame({"code": [code, code], "time_key": ["2024-01-02", "2024-01-03"], "close": [480.0, 482.0]})
             return moomoo.RET_OK, df, None
@@ -102,16 +105,21 @@ def test_cmd_download_data_end_to_end_against_mocked_gateway(tmp_path, monkeypat
     result = alpha_bot_engine.cmd_download_data(argparse_ns(start="2024-01-01", end="2024-01-05"))
     assert result == 0
 
+    # the Moomoo API must always be called with the "US."-qualified code...
+    assert set(requested_codes) == {"US.SPY", "US.XLE", "US.VIX"}
+
     out = capsys.readouterr().out
     assert "SPY: ok" in out
     assert "XLE: ok" in out  # price ok...
     assert "No IV proxy configured for: XLE" in out  # ...but no IV proxy for XLE
 
+    # ...while cache files stay named after the bare ticker
     spy_prices = pd.read_csv(tmp_path / "backtest" / "_cache" / "prices" / "SPY.csv")
     assert list(spy_prices["close"]) == [480.0, 482.0]
     spy_iv = pd.read_csv(tmp_path / "backtest" / "_cache" / "iv" / "SPY.csv")
     assert spy_iv["iv"].iloc[0] == pytest.approx(0.14)
     assert not (tmp_path / "backtest" / "_cache" / "iv" / "XLE.csv").exists()
+    assert not (tmp_path / "backtest" / "_cache" / "prices" / "US.SPY.csv").exists()
 
 
 def test_cmd_download_data_closes_dangling_connection_from_a_previous_call_first(tmp_path, monkeypatch, capsys):

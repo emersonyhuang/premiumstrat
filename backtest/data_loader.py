@@ -311,6 +311,23 @@ IV_PROXY_SYMBOL_MAP: dict[str, str] = {
     "GLD": "US.GVZ",   # CBOE Gold ETF Volatility Index
     "TLT": "US.MOVE",  # ICE BofA MOVE Index (bond-vol proxy; TYVIX was discontinued)
 }
+assert all(code.startswith("US.") for code in IV_PROXY_SYMBOL_MAP.values()), (
+    "IV_PROXY_SYMBOL_MAP values must use the same 'US.'-prefixed Moomoo security "
+    "code format as the price download side of download_backtest_data"
+)
+
+MOOMOO_MARKET_PREFIX = "US."  # every ETF_BASKET ticker here is a US-listed symbol
+
+
+def _to_moomoo_code(ticker: str, market_prefix: str = MOOMOO_MARKET_PREFIX) -> str:
+    """
+    Moomoo's quote API expects a market-qualified security code (e.g. "US.SPY"),
+    not the bare ticker ("SPY") our config/cache/CSV filenames use everywhere
+    else. Prefixes `ticker` unless it's already market-qualified (contains a
+    "."), so passing an already-prefixed code (as in IV_PROXY_SYMBOL_MAP) is a
+    harmless no-op rather than a double-prefix bug.
+    """
+    return ticker if "." in ticker else f"{market_prefix}{ticker}"
 
 
 def _kline_to_price_csv(kline_df: pd.DataFrame, out_path: Path) -> int:
@@ -348,6 +365,12 @@ def download_backtest_data(
     any ticker present in `iv_proxy_map` (written to {cache_dir}/iv/{ticker}.csv,
     scaled from index points to a decimal fraction).
 
+    `tickers` and `iv_proxy_map` keys/filenames stay bare (e.g. "SPY") to match
+    config.ETF_BASKET and every other cache/loader path in this module — only
+    the Moomoo API *call* itself uses the market-qualified code (e.g. "US.SPY"),
+    via `_to_moomoo_code`. IV_PROXY_SYMBOL_MAP's values are already fully
+    qualified (e.g. "US.VIX"), so that prefixing is a no-op there.
+
     `client` is a gateway.moomoo_client.MoomooClient — quote-only calls, so any
     mode works, but a trade context is never constructed. Rate limiting and
     retry/backoff are inherited from MoomooClient's own wrapped methods; after
@@ -366,20 +389,23 @@ def download_backtest_data(
     results: dict[str, dict[str, str]] = {"prices": {}, "iv": {}}
 
     for ticker in tickers:
+        moomoo_code = _to_moomoo_code(ticker)
         try:
-            kline, _ = client.request_history_kline(ticker, start=start_date, end=end_date, max_count=None)
+            kline, _ = client.request_history_kline(moomoo_code, start=start_date, end=end_date, max_count=None)
         except GatewayError as exc:
-            log(f"[download_backtest_data] FAILED price history for {ticker}: {exc}")
+            log(f"[download_backtest_data] FAILED price history for {ticker} ({moomoo_code}): {exc}")
             results["prices"][ticker] = "failed"
             continue
 
         if kline.empty:
-            log(f"[download_backtest_data] no price data returned for {ticker}")
+            log(f"[download_backtest_data] no price data returned for {ticker} ({moomoo_code})")
             results["prices"][ticker] = "empty"
         else:
+            # File name stays the bare ticker — HistoricalDataSource/config.ETF_BASKET
+            # never see the "US." prefix, only the Moomoo API call does.
             n = _kline_to_price_csv(kline, cache_dir / "prices" / f"{ticker}.csv")
             results["prices"][ticker] = "ok"
-            log(f"[download_backtest_data] wrote {n} price rows for {ticker}")
+            log(f"[download_backtest_data] wrote {n} price rows for {ticker} (source={moomoo_code})")
 
         try:
             quota = client.get_history_kl_quota()
@@ -396,10 +422,11 @@ def download_backtest_data(
             results["iv"][ticker] = "skipped"
             continue
 
+        proxy_moomoo_code = _to_moomoo_code(proxy_code)
         try:
-            iv_kline, _ = client.request_history_kline(proxy_code, start=start_date, end=end_date, max_count=None)
+            iv_kline, _ = client.request_history_kline(proxy_moomoo_code, start=start_date, end=end_date, max_count=None)
         except GatewayError as exc:
-            log(f"[download_backtest_data] FAILED IV proxy ({proxy_code}) for {ticker}: {exc}")
+            log(f"[download_backtest_data] FAILED IV proxy ({proxy_moomoo_code}) for {ticker}: {exc}")
             results["iv"][ticker] = "failed"
             continue
 
