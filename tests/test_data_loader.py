@@ -167,3 +167,115 @@ def test_historical_data_source_prefers_real_historical_chain_when_present(tmp_p
     assert set(chain["source"]) == {"HISTORICAL"}
     assert ds.chain_source_counts["HISTORICAL"] == 1
     assert ds.chain_source_counts["MODELED"] == 0
+
+
+# -- download_backtest_data (quote-only Moomoo gateway backfill) -----------------
+
+
+class FakeDownloadClient:
+    """
+    Duck-types the two MoomooClient methods download_backtest_data calls.
+    Configurable per-code behavior so tests can simulate success/empty/failure
+    without mocking the real moomoo SDK (that's covered in test_moomoo_client.py).
+    """
+
+    def __init__(self, kline_by_code=None, raise_for_codes=None, quota_raises=False):
+        self.kline_by_code = kline_by_code or {}
+        self.raise_for_codes = raise_for_codes or set()
+        self.quota_raises = quota_raises
+        self.requested_codes = []
+
+    def request_history_kline(self, code, start=None, end=None, max_count=None):
+        from gateway.moomoo_client import GatewayError
+
+        self.requested_codes.append(code)
+        if code in self.raise_for_codes:
+            raise GatewayError(f"simulated failure for {code}")
+        df = self.kline_by_code.get(code, pd.DataFrame(columns=["code", "time_key", "close"]))
+        return df, None
+
+    def get_history_kl_quota(self, get_detail=False):
+        from gateway.moomoo_client import GatewayError
+
+        if self.quota_raises:
+            raise GatewayError("simulated quota-query failure")
+        return {"used_quota": 5, "remain_quota": 995, "detail_list": []}
+
+
+def _kline_df(code, dates, closes):
+    return pd.DataFrame({"code": [code] * len(dates), "time_key": dates, "close": closes})
+
+
+def test_download_backtest_data_writes_price_and_iv_proxy_csvs(tmp_path):
+    client = FakeDownloadClient(
+        kline_by_code={
+            "SPY": _kline_df("SPY", ["2024-01-02", "2024-01-03"], [470.0, 472.5]),
+            "US.VIX": _kline_df("US.VIX", ["2024-01-02", "2024-01-03"], [13.5, 14.0]),
+        }
+    )
+    logs = []
+    results = data_loader.download_backtest_data(
+        client, ["SPY"], "2024-01-01", "2024-01-05", cache_dir=tmp_path, log=logs.append
+    )
+
+    assert results == {"prices": {"SPY": "ok"}, "iv": {"SPY": "ok"}}
+
+    price_df = pd.read_csv(tmp_path / "prices" / "SPY.csv")
+    assert list(price_df.columns) == ["date", "close"]
+    assert list(price_df["close"]) == [470.0, 472.5]
+
+    iv_df = pd.read_csv(tmp_path / "iv" / "SPY.csv")
+    assert list(iv_df.columns) == ["date", "iv"]
+    assert iv_df["iv"].iloc[0] == pytest.approx(0.135)  # 13.5 / 100
+    assert any("quota" in line for line in logs)
+
+
+def test_download_backtest_data_skips_iv_for_ticker_without_proxy_mapping(tmp_path):
+    client = FakeDownloadClient(kline_by_code={"XLE": _kline_df("XLE", ["2024-01-02"], [85.0])})
+    results = data_loader.download_backtest_data(client, ["XLE"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
+
+    assert results["prices"]["XLE"] == "ok"
+    assert results["iv"]["XLE"] == "skipped"
+    assert not (tmp_path / "iv" / "XLE.csv").exists()
+
+
+def test_download_backtest_data_handles_price_fetch_failure_without_crashing(tmp_path):
+    client = FakeDownloadClient(raise_for_codes={"SPY"})
+    results = data_loader.download_backtest_data(client, ["SPY", "XLE"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
+
+    assert results["prices"]["SPY"] == "failed"
+    assert not (tmp_path / "prices" / "SPY.csv").exists()
+    # a failure on one ticker must not stop the rest of the batch
+    assert client.requested_codes[-1] == "XLE"
+
+
+def test_download_backtest_data_handles_empty_kline(tmp_path):
+    client = FakeDownloadClient(kline_by_code={})  # every code returns an empty frame by default
+    results = data_loader.download_backtest_data(client, ["SPY"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
+
+    assert results["prices"]["SPY"] == "empty"
+    assert not (tmp_path / "prices" / "SPY.csv").exists()
+
+
+def test_download_backtest_data_continues_when_quota_query_fails(tmp_path):
+    client = FakeDownloadClient(
+        kline_by_code={"SPY": _kline_df("SPY", ["2024-01-02"], [470.0])}, quota_raises=True
+    )
+    results = data_loader.download_backtest_data(client, ["SPY"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
+    # quota logging is best-effort; a failure there must not block the actual download
+    assert results["prices"]["SPY"] == "ok"
+
+
+def test_download_backtest_data_respects_custom_iv_proxy_map(tmp_path):
+    client = FakeDownloadClient(
+        kline_by_code={
+            "XLE": _kline_df("XLE", ["2024-01-02"], [85.0]),
+            "US.OVX": _kline_df("US.OVX", ["2024-01-02"], [30.0]),
+        }
+    )
+    results = data_loader.download_backtest_data(
+        client, ["XLE"], "2024-01-01", "2024-01-05", cache_dir=tmp_path, iv_proxy_map={"XLE": "US.OVX"}
+    )
+    assert results["iv"]["XLE"] == "ok"
+    iv_df = pd.read_csv(tmp_path / "iv" / "XLE.csv")
+    assert iv_df["iv"].iloc[0] == pytest.approx(0.30)

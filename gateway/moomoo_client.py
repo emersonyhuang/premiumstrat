@@ -196,6 +196,51 @@ class MoomooClient:
         return data
 
     @retry_with_backoff()
+    def request_history_kline(
+        self,
+        code: str,
+        start=None,
+        end=None,
+        ktype=None,
+        autype=None,
+        max_count: int | None = None,
+        page_req_key=None,
+    ):
+        """
+        Historical daily (or other) K-line data for backfilling the backtest
+        cache. `max_count=None` tells the SDK to page through *all* results
+        between start/end internally — see backtest/data_loader.download_backtest_data.
+        Returns (kline_dataframe, next_page_req_key).
+        """
+        self._rate_limiter.acquire()
+        from moomoo import RET_OK, AuType, KLType
+
+        ktype = KLType.K_DAY if ktype is None else ktype
+        autype = AuType.QFQ if autype is None else autype
+
+        ctx = self.connect_quote()
+        ret, data, next_page_req_key = ctx.request_history_kline(
+            code, start=start, end=end, ktype=ktype, autype=autype, max_count=max_count, page_req_key=page_req_key
+        )
+        if ret != RET_OK:
+            raise GatewayError(f"request_history_kline failed for {code!r}: {data}")
+        return data, next_page_req_key
+
+    @retry_with_backoff()
+    def get_history_kl_quota(self, get_detail: bool = False) -> dict:
+        """Remaining/used historical K-line quota — a separate, coarser-grained
+        quota from the per-30s API rate limit RateLimiter enforces above."""
+        self._rate_limiter.acquire()
+        from moomoo import RET_OK
+
+        ctx = self.connect_quote()
+        ret, result = ctx.get_history_kl_quota(get_detail=get_detail)
+        if ret != RET_OK:
+            raise GatewayError(f"get_history_kl_quota failed: {result}")
+        used_quota, remain_quota, detail_list = result
+        return {"used_quota": used_quota, "remain_quota": remain_quota, "detail_list": detail_list}
+
+    @retry_with_backoff()
     def get_option_chain(self, code: str, start=None, end=None, option_type="ALL", option_cond_type="ALL"):
         self._rate_limiter.acquire()
         from moomoo import RET_OK

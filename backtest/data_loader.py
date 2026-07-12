@@ -13,6 +13,15 @@ Where a real historical options-chain snapshot isn't available for a given date,
 underlying price + IV. Every row is tagged `source='MODELED'` (vs `source='HISTORICAL'`
 for a real, vendor-supplied chain loaded by `load_historical_chain`) so backtest
 reports can show what fraction of results rest on modeled vs. historical prices.
+
+`download_backtest_data` is the one exception to "no vendor is bundled": it
+populates the local price cache from your own already-installed Moomoo OpenD
+gateway (quote-only — it never touches a trade context) and, for the handful of
+underlyings with a well-known correlated volatility index (see
+IV_PROXY_SYMBOL_MAP), a real published index level as an IV *proxy*. That proxy
+is not a genuine 30-day constant-maturity option-implied-vol series, and it is
+not available at all for tickers without an entry in the map — those still need
+their own IV history.
 """
 from __future__ import annotations
 
@@ -277,3 +286,129 @@ class HistoricalDataSource:
         modeled = model_chain_snapshot(ticker, quote_date, expiration, spot, current_iv, strikes=strikes)
         self.chain_source_counts["MODELED"] += len(modeled)
         return modeled
+
+
+# -- backtest cache population from a live Moomoo gateway ----------------------
+
+# Well-known volatility-index proxies for underlyings that have one. This is a
+# real, published index level standing in for a genuine 30-day constant-maturity
+# option-implied-vol series — a documented approximation, not a fabricated
+# number — and it is deliberately NOT exhaustive. Tickers with no entry here
+# (e.g. sector/country ETFs without a dedicated CBOE-style vol index) get no IV
+# file from this routine and still need their own IV history supplied.
+#
+# Note on TLT: CBOE discontinued the TYVIX (10-year Treasury vol) index in
+# March 2020. ICE BofA MOVE Index is used here instead as the standard bond-vol
+# benchmark; swap it if your Moomoo listings differ.
+#
+# Exact security codes depend on Moomoo's symbol conventions and your account's
+# market data permissions for indices — verify a code resolves (e.g. via
+# get_market_snapshot) before relying on it if downloads come back empty.
+IV_PROXY_SYMBOL_MAP: dict[str, str] = {
+    "SPY": "US.VIX",   # CBOE Volatility Index — S&P 500 30-day IV
+    "QQQ": "US.VXN",   # CBOE Nasdaq-100 Volatility Index
+    "IWM": "US.RVX",   # CBOE Russell 2000 Volatility Index
+    "GLD": "US.GVZ",   # CBOE Gold ETF Volatility Index
+    "TLT": "US.MOVE",  # ICE BofA MOVE Index (bond-vol proxy; TYVIX was discontinued)
+}
+
+
+def _kline_to_price_csv(kline_df: pd.DataFrame, out_path: Path) -> int:
+    df = kline_df[["time_key", "close"]].rename(columns={"time_key": "date"})
+    df["date"] = pd.to_datetime(df["date"]).dt.date
+    df = df.sort_values("date").drop_duplicates(subset="date")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_path, index=False)
+    return len(df)
+
+
+def _kline_to_iv_csv(kline_df: pd.DataFrame, out_path: Path, scale: float = 0.01) -> int:
+    df = kline_df[["time_key", "close"]].rename(columns={"time_key": "date", "close": "iv"})
+    df["date"] = pd.to_datetime(df["date"]).dt.date
+    df["iv"] = df["iv"].astype(float) * scale
+    df = df.sort_values("date").drop_duplicates(subset="date")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_path, index=False)
+    return len(df)
+
+
+def download_backtest_data(
+    client,
+    tickers: list[str],
+    start_date: str,
+    end_date: str,
+    cache_dir: str | Path | None = None,
+    iv_proxy_map: dict[str, str] | None = None,
+    log=print,
+) -> dict:
+    """
+    Populates the local backtest cache from a live Moomoo OpenD gateway:
+    daily close price history for every ticker in `tickers` (written to
+    {cache_dir}/prices/{ticker}.csv), plus a volatility-index PROXY series for
+    any ticker present in `iv_proxy_map` (written to {cache_dir}/iv/{ticker}.csv,
+    scaled from index points to a decimal fraction).
+
+    `client` is a gateway.moomoo_client.MoomooClient — quote-only calls, so any
+    mode works, but a trade context is never constructed. Rate limiting and
+    retry/backoff are inherited from MoomooClient's own wrapped methods; after
+    each ticker this logs the remaining historical K-line quota via
+    `get_history_kl_quota()`, since that quota is separate from (and coarser
+    than) the general per-30s API rate limit.
+
+    Returns a per-ticker status dict: {"prices": {...}, "iv": {...}}, values in
+    {"ok", "empty", "failed", "skipped"} — callers can use this to see exactly
+    what did and didn't get written without re-parsing log output.
+    """
+    from gateway.moomoo_client import GatewayError
+
+    cache_dir = _cache_dir(cache_dir)
+    proxy_map = IV_PROXY_SYMBOL_MAP if iv_proxy_map is None else iv_proxy_map
+    results: dict[str, dict[str, str]] = {"prices": {}, "iv": {}}
+
+    for ticker in tickers:
+        try:
+            kline, _ = client.request_history_kline(ticker, start=start_date, end=end_date, max_count=None)
+        except GatewayError as exc:
+            log(f"[download_backtest_data] FAILED price history for {ticker}: {exc}")
+            results["prices"][ticker] = "failed"
+            continue
+
+        if kline.empty:
+            log(f"[download_backtest_data] no price data returned for {ticker}")
+            results["prices"][ticker] = "empty"
+        else:
+            n = _kline_to_price_csv(kline, cache_dir / "prices" / f"{ticker}.csv")
+            results["prices"][ticker] = "ok"
+            log(f"[download_backtest_data] wrote {n} price rows for {ticker}")
+
+        try:
+            quota = client.get_history_kl_quota()
+            log(
+                f"[download_backtest_data] history K-line quota — used: {quota['used_quota']}, "
+                f"remaining: {quota['remain_quota']}"
+            )
+        except GatewayError as exc:
+            log(f"[download_backtest_data] could not read history K-line quota: {exc}")
+
+        proxy_code = proxy_map.get(ticker)
+        if not proxy_code:
+            log(f"[download_backtest_data] no IV proxy configured for {ticker!r} — skipping IV (see IV_PROXY_SYMBOL_MAP)")
+            results["iv"][ticker] = "skipped"
+            continue
+
+        try:
+            iv_kline, _ = client.request_history_kline(proxy_code, start=start_date, end=end_date, max_count=None)
+        except GatewayError as exc:
+            log(f"[download_backtest_data] FAILED IV proxy ({proxy_code}) for {ticker}: {exc}")
+            results["iv"][ticker] = "failed"
+            continue
+
+        if iv_kline.empty:
+            log(f"[download_backtest_data] no IV proxy data returned for {ticker} ({proxy_code})")
+            results["iv"][ticker] = "empty"
+        else:
+            n = _kline_to_iv_csv(iv_kline, cache_dir / "iv" / f"{ticker}.csv")
+            results["iv"][ticker] = "ok"
+            log(f"[download_backtest_data] wrote {n} IV proxy rows for {ticker} (source={proxy_code})")
+
+    return results

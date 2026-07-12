@@ -15,7 +15,18 @@ MOOMOO_HOST = "127.0.0.1"
 MOOMOO_PORT = 11111
 
 # --- ETF Premium Strategy ---
-ETF_BASKET = []  # user must populate; no default list is prescribed as a recommendation
+ETF_BASKET = [
+    "SPY",  # S&P 500 Index (Broad Market Equity)
+    "IWM",  # Russell 2000 (Small Cap Equity - Excellent Volatility Premium)
+    "QQQ",  # Nasdaq 100 (Tech Heavy - High Premium Volatility)
+    "TLT",  # 20+ Year Treasury Bonds (Fixed Income Volatility)
+    "GLD",  # Gold Shares (Precious Metals / Alternative Asset)
+    "EEM",  # Emerging Markets ETF (Geopolitical Risk Premium)
+    "XLE",  # Energy Select Sector (High Skew Commodities Play)
+    "XLK",  # Technology Select Sector
+    "XLF",  # Financial Select Sector
+    "FXE"   # Euro Trust (Currency Volatility)
+] # user must populate; no default list is prescribed as a recommendation
 ETF_TARGET_DELTA = 0.20
 ETF_TARGET_DTE = 7
 ETF_DTE_TOLERANCE_DAYS = 2

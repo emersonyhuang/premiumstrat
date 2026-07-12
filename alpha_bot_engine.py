@@ -55,6 +55,41 @@ def _print_report(report: dict) -> None:
             print(f"{key}: {value}")
 
 
+# -- download-data (populate the local backtest cache) --------------------------
+
+
+def cmd_download_data(args) -> int:
+    from backtest.data_loader import download_backtest_data
+    from gateway.moomoo_client import MoomooClient
+
+    if not config.ETF_BASKET:
+        print("config.ETF_BASKET is empty — nothing to download.")
+        return 1
+
+    # Quote-only: request_history_kline/get_history_kl_quota have no mode gate,
+    # and a trade context is never constructed here regardless of MODE.
+    client = MoomooClient(mode="backtest")
+    try:
+        results = download_backtest_data(client, config.ETF_BASKET, args.start, args.end)
+    finally:
+        client.close()
+
+    print("Download complete.")
+    for section, tickers in results.items():
+        print(f"{section}:")
+        for ticker, status in tickers.items():
+            print(f"  {ticker}: {status}")
+
+    skipped = [t for t, status in results["iv"].items() if status == "skipped"]
+    if skipped:
+        print(
+            f"\nNo IV proxy configured for: {', '.join(skipped)} — see "
+            "backtest/data_loader.py:IV_PROXY_SYMBOL_MAP. Supply IV history for "
+            "these yourself before backtesting them."
+        )
+    return 0
+
+
 # -- screen -----------------------------------------------------------------------
 
 
@@ -229,6 +264,13 @@ def cmd_report(args) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="alpha_bot_engine")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_download = sub.add_parser(
+        "download-data", help="Populate the local backtest price/IV cache via the Moomoo gateway (quote-only)"
+    )
+    p_download.add_argument("--start", required=True)
+    p_download.add_argument("--end", required=True)
+    p_download.set_defaults(func=cmd_download_data)
 
     p_screen = sub.add_parser("screen", help="Run the VRP screen and print a ranked watchlist")
     p_screen.add_argument("--as-of", default=None)

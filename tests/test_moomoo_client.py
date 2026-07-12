@@ -27,6 +27,24 @@ class FakeQuoteCtx:
 
         return moomoo.RET_OK, {"market_us": "OPEN"}
 
+    def request_history_kline(self, code, start=None, end=None, ktype=None, autype=None, max_count=None, page_req_key=None):
+        import moomoo
+        import pandas as pd
+
+        df = pd.DataFrame(
+            {
+                "code": [code, code],
+                "time_key": ["2024-01-02", "2024-01-03"],
+                "close": [100.0, 101.5],
+            }
+        )
+        return moomoo.RET_OK, df, None
+
+    def get_history_kl_quota(self, get_detail=False):
+        import moomoo
+
+        return moomoo.RET_OK, (10, 990, [])
+
     def close(self):
         self.closed = True
 
@@ -89,6 +107,26 @@ def test_get_market_snapshot_returns_data():
     client = MoomooClient(mode="backtest")
     data = client.get_market_snapshot(["US.SPY250718C500000"])
     assert data[0]["code"] == "US.SPY250718C500000"
+
+
+def test_request_history_kline_returns_dataframe_and_page_key():
+    client = MoomooClient(mode="backtest")
+    df, next_key = client.request_history_kline("US.SPY", start="2024-01-01", end="2024-01-03")
+    assert list(df["close"]) == [100.0, 101.5]
+    assert next_key is None
+
+
+def test_request_history_kline_works_in_backtest_mode_no_trade_context_needed():
+    # historical K-line is quote-only; must not require paper mode or unlocking
+    client = MoomooClient(mode="backtest")
+    client.request_history_kline("US.SPY", start="2024-01-01", end="2024-01-03")
+    assert client._trade_ctx is None
+
+
+def test_get_history_kl_quota_returns_named_fields():
+    client = MoomooClient(mode="backtest")
+    quota = client.get_history_kl_quota()
+    assert quota == {"used_quota": 10, "remain_quota": 990, "detail_list": []}
 
 
 def test_backtest_mode_cannot_construct_trade_context():

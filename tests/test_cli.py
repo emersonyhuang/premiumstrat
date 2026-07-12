@@ -53,6 +53,67 @@ def test_parser_dispatches_paper_roll_friday():
     assert args.func is alpha_bot_engine.cmd_paper_roll_friday
 
 
+def test_parser_dispatches_download_data():
+    parser = alpha_bot_engine.build_parser()
+    args = parser.parse_args(["download-data", "--start", "2024-01-01", "--end", "2024-12-31"])
+    assert args.func is alpha_bot_engine.cmd_download_data
+    assert args.start == "2024-01-01"
+    assert args.end == "2024-12-31"
+
+
+# -- cmd_download_data ------------------------------------------------------------
+
+
+def test_cmd_download_data_returns_error_when_etf_basket_empty(monkeypatch, capsys):
+    monkeypatch.setattr(config, "ETF_BASKET", [])
+    result = alpha_bot_engine.cmd_download_data(argparse_ns(start="2024-01-01", end="2024-12-31"))
+    assert result == 1
+    assert "ETF_BASKET is empty" in capsys.readouterr().out
+
+
+def test_cmd_download_data_end_to_end_against_mocked_gateway(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY", "XLE"])
+    monkeypatch.setenv("MOOMOO_UNLOCK_PWD_MD5", "unused")
+
+    import moomoo
+
+    class FakeQuoteCtx:
+        def __init__(self, host=None, port=None):
+            pass
+
+        def request_history_kline(self, code, start=None, end=None, ktype=None, autype=None, max_count=None, page_req_key=None):
+            if code == "US.VIX":
+                df = pd.DataFrame({"code": ["US.VIX"], "time_key": ["2024-01-02"], "close": [14.0]})
+            elif code == "XLE":
+                df = pd.DataFrame({"code": ["XLE"], "time_key": ["2024-01-02"], "close": [85.0]})
+            else:
+                df = pd.DataFrame({"code": [code, code], "time_key": ["2024-01-02", "2024-01-03"], "close": [480.0, 482.0]})
+            return moomoo.RET_OK, df, None
+
+        def get_history_kl_quota(self, get_detail=False):
+            return moomoo.RET_OK, (3, 997, [])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(moomoo, "OpenQuoteContext", FakeQuoteCtx)
+
+    result = alpha_bot_engine.cmd_download_data(argparse_ns(start="2024-01-01", end="2024-01-05"))
+    assert result == 0
+
+    out = capsys.readouterr().out
+    assert "SPY: ok" in out
+    assert "XLE: ok" in out  # price ok...
+    assert "No IV proxy configured for: XLE" in out  # ...but no IV proxy for XLE
+
+    spy_prices = pd.read_csv(tmp_path / "backtest" / "_cache" / "prices" / "SPY.csv")
+    assert list(spy_prices["close"]) == [480.0, 482.0]
+    spy_iv = pd.read_csv(tmp_path / "backtest" / "_cache" / "iv" / "SPY.csv")
+    assert spy_iv["iv"].iloc[0] == pytest.approx(0.14)
+    assert not (tmp_path / "backtest" / "_cache" / "iv" / "XLE.csv").exists()
+
+
 # -- cmd_screen guard rails -----------------------------------------------------------
 
 
