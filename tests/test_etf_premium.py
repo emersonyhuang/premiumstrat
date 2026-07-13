@@ -12,7 +12,9 @@ import config
 from backtest.engine import BacktestEngine
 from gateway.chain_parser import CHAIN_COLUMNS
 from journal.trade_logger import TradeLogger
-from strategies.etf_premium import EtfPremiumStrategy, next_weekly_expiration
+from risk import vrp_sizing
+from strategies import vrp_screen
+from strategies.etf_premium import EtfPremiumStrategy, TranchePlan, next_weekly_expiration
 
 
 @pytest.fixture
@@ -83,6 +85,19 @@ def _price_series(n, start_price=500.0, daily_sigma=0.003, seed=1, start="2024-0
 
 def _flat_iv(n, level=0.20, start="2024-01-02"):
     return pd.Series(level, index=pd.bdate_range(start=start, periods=n))
+
+
+def _iv_series_high_history_recent_step_down(n, historical_level=0.35, current_level=0.25, step_at=270, start="2024-01-02"):
+    """
+    IV history that's *elevated* throughout (so mean_vrp > 0 against quiet
+    realized vol, and iv_percentile at `current_level` is low relative to its
+    own history) while still being high enough vs. quiet realized vol for
+    VRP_Spread to land in the dynamic-sizing 3x/iron-condor band at `current_level`.
+    A flat IV series fails this: it always sits at its own 100th percentile.
+    """
+    series = pd.Series(historical_level, index=pd.bdate_range(start=start, periods=n))
+    series.iloc[step_at:] = current_level
+    return series
 
 
 # -- screen_universe --------------------------------------------------------------
@@ -246,6 +261,291 @@ def test_on_bar_resets_rotation_count_when_requalified(monkeypatch, logger):
 
     as_of = prices["SPY"].index[250]
     strategy.on_bar(engine, as_of)
+
+    assert strategy.state["SPY"].rotation_count == 0
+    assert strategy.state["SPY"].open_trade_ids
+
+
+# -- iron condor construction (build_entry_proposal / enter_position) -----------
+
+
+def test_build_entry_proposal_iron_condor_adds_long_wing_legs():
+    prices = {"SPY": _price_series(300)}
+    ivs = {"SPY": _flat_iv(300)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+
+    built = strategy.build_entry_proposal("SPY", as_of_date=date(2024, 6, 3), qty=2, iron_condor=True)
+    assert built is not None
+    proposal, meta = built
+
+    assert proposal.structure == "iron_condor"
+    assert len(proposal.legs) == 4
+    short_legs = [leg for leg in proposal.legs if leg.side == "SHORT"]
+    long_legs = [leg for leg in proposal.legs if leg.side == "LONG"]
+    assert {leg.call_put for leg in short_legs} == {"CALL", "PUT"}
+    assert {leg.call_put for leg in long_legs} == {"CALL", "PUT"}
+    assert all(leg.qty == 2 for leg in proposal.legs)
+    # wings are further from spot than the short strikes they protect
+    long_call = next(leg for leg in long_legs if leg.call_put == "CALL")
+    short_call = next(leg for leg in short_legs if leg.call_put == "CALL")
+    assert long_call.strike > short_call.strike
+    long_put = next(leg for leg in long_legs if leg.call_put == "PUT")
+    short_put = next(leg for leg in short_legs if leg.call_put == "PUT")
+    assert long_put.strike < short_put.strike
+
+
+def test_build_entry_proposal_iron_condor_returns_none_without_wing_strikes():
+    prices = {"SPY": _price_series(300)}
+    ivs = {"SPY": _flat_iv(300)}
+    # only near-the-money strikes -- no 5-delta wings available
+    near_chain = pd.DataFrame(
+        [_chain_row(520.0, "CALL", 0.20), _chain_row(480.0, "PUT", -0.20)], columns=CHAIN_COLUMNS
+    )
+    ds = FakeDataSource(prices, ivs, near_chain)
+    strategy = EtfPremiumStrategy(ds)
+
+    built = strategy.build_entry_proposal("SPY", as_of_date=date(2024, 6, 3), iron_condor=True)
+    assert built is None  # never silently falls back to an unprotected naked position
+
+
+def test_enter_position_iron_condor_sets_defined_risk_and_nets_wing_cost(logger):
+    prices = {"SPY": _price_series(300)}
+    ivs = {"SPY": _flat_iv(300)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    as_of = prices["SPY"].index[250]
+    trade_id = strategy.enter_position(engine, "SPY", as_of, qty=1, iron_condor=True, size_multiplier=2.0)
+
+    assert trade_id is not None
+    proposal = strategy.state["SPY"].proposals[0]
+    assert proposal.structure == "iron_condor"
+    assert proposal.size_multiplier == pytest.approx(2.0)
+    assert proposal.max_theoretical_loss is not None
+    assert proposal.max_theoretical_loss > 0
+    # net credit is strictly less than a naked strangle's gross credit, since buying wings costs money
+    call_row = _standard_chain()
+    naive_gross_credit = 2.0 * 100.0  # matches _standard_chain()'s mid=2.0 short legs, qty=1
+    assert proposal.credit_received < naive_gross_credit
+
+    trades = logger.get_trades(mode="backtest")
+    assert trades.iloc[0]["structure"] == "iron_condor"
+    assert trades.iloc[0]["size_multiplier"] == pytest.approx(2.0)
+
+
+# -- VRP sizing helpers (_current_iv / _rolling_rv) ------------------------------
+
+
+def test_current_iv_returns_last_value_as_of_date():
+    ivs = _flat_iv(300, level=0.18)
+    ds = FakeDataSource({"SPY": _price_series(300)}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    result = strategy._current_iv("SPY", ivs.index[100])
+    assert result == pytest.approx(0.18)
+
+
+def test_current_iv_none_when_no_data_as_of_date():
+    ivs = _flat_iv(300, level=0.18, start="2024-06-01")
+    ds = FakeDataSource({"SPY": _price_series(300, start="2024-06-01")}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    result = strategy._current_iv("SPY", date(2020, 1, 1))  # long before any IV history exists
+    assert result is None
+
+
+def test_rolling_rv_matches_vrp_screen_realized_vol():
+    prices = _price_series(300, daily_sigma=0.01, seed=5)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": _flat_iv(300)}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+
+    as_of = prices.index[250]
+    result = strategy._rolling_rv("SPY", as_of)
+
+    expected_series = vrp_screen.realized_vol(prices, window=config.VRP_SIZING_RV_WINDOW_DAYS)
+    expected = float(expected_series[expected_series.index <= pd.Timestamp(as_of)].dropna().iloc[-1])
+    assert result == pytest.approx(expected)
+
+
+def test_rolling_rv_none_when_insufficient_history():
+    prices = _price_series(5)  # far fewer than VRP_SIZING_RV_WINDOW_DAYS
+    ds = FakeDataSource({"SPY": prices}, {"SPY": _flat_iv(5)}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    assert strategy._rolling_rv("SPY", prices.index[-1]) is None
+
+
+# -- dynamic entry planning (_plan_dynamic_entry / _start_dynamic_entry) ---------
+
+
+def test_plan_dynamic_entry_none_when_vrp_spread_non_positive():
+    prices = _price_series(300, daily_sigma=0.05, seed=6)  # loud realized vol
+    ivs = _flat_iv(300, level=0.05)  # low IV relative to realized vol -> spread <= 0
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+
+    plan = strategy._plan_dynamic_entry("SPY", prices.index[280])
+    assert plan is None
+
+
+def test_plan_dynamic_entry_matches_independently_computed_multiplier():
+    prices = _price_series(300, daily_sigma=0.002, seed=11)  # quiet realized vol
+    ivs = _flat_iv(300, level=0.25)  # elevated IV relative to quiet realized vol
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    # ground truth, computed the same way the strategy does internally but independently here
+    rv_series = vrp_screen.realized_vol(prices, window=config.VRP_SIZING_RV_WINDOW_DAYS)
+    rolling_rv = float(rv_series[rv_series.index <= pd.Timestamp(as_of)].dropna().iloc[-1])
+    expected_spread = vrp_sizing.compute_vrp_spread(0.25, rolling_rv)
+    expected_multiplier = vrp_sizing.compute_size_multiplier(expected_spread)
+    assert expected_multiplier is not None  # sanity-check the scenario actually triggers an entry
+
+    plan = strategy._plan_dynamic_entry("SPY", as_of)
+    assert plan is not None
+    assert plan.multiplier == pytest.approx(expected_multiplier)
+    assert plan.total_qty == vrp_sizing.multiplier_to_qty(expected_multiplier)
+    assert plan.tranche_qtys == vrp_sizing.tranche_quantities(plan.total_qty)
+    assert sum(plan.tranche_qtys) == plan.total_qty
+    assert plan.is_iron_condor == vrp_sizing.requires_iron_condor(expected_multiplier)
+
+
+def test_start_dynamic_entry_does_not_set_a_plan_when_spread_non_positive(logger):
+    prices = _price_series(300, daily_sigma=0.05, seed=6)
+    ivs = _flat_iv(300, level=0.05)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    strategy._start_dynamic_entry(engine, "SPY", prices.index[280])
+    assert strategy.state["SPY"].tranche_plan is None
+    assert strategy.state["SPY"].open_trade_ids == []
+
+
+def test_start_dynamic_entry_with_zero_first_tranche_leaves_plan_active_and_no_trade(logger):
+    # Force a plan whose first tranche is 0 contracts (total_qty=1 with the
+    # default .34/.33/.33 weights -> tranche_qtys = [0, 1, 0]).
+    prices = _price_series(300, daily_sigma=0.002, seed=11)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": _flat_iv(300)}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    forced_plan = TranchePlan(
+        total_qty=1, tranche_qtys=[0, 1, 0], expiration=next_weekly_expiration(as_of), multiplier=1.0
+    )
+    strategy.state["SPY"].tranche_plan = forced_plan
+    strategy._enter_next_tranche(engine, "SPY", as_of, forced_plan)
+
+    assert strategy.state["SPY"].open_trade_ids == []  # tranche 1 was 0 contracts, nothing entered
+    assert strategy.state["SPY"].tranche_plan is not None  # plan not complete -- 2 tranches remain
+    assert strategy.state["SPY"].tranche_plan.tranches_done == 1
+
+
+# -- continuing / abandoning an in-progress tranche plan -------------------------
+
+
+def test_continue_tranche_plan_enters_next_tranche_when_conditions_still_hold(logger):
+    prices = _price_series(300, daily_sigma=0.002, seed=11)
+    ivs = _flat_iv(300, level=0.25)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    plan = TranchePlan(total_qty=3, tranche_qtys=[1, 1, 1], expiration=next_weekly_expiration(as_of), multiplier=3.0)
+    strategy.state["SPY"].tranche_plan = plan
+
+    strategy._continue_tranche_plan(engine, "SPY", as_of, passed={"SPY"})
+
+    assert len(strategy.state["SPY"].open_trade_ids) == 1
+    assert plan.tranches_done == 1
+    assert strategy.state["SPY"].tranche_plan is plan  # still in progress (2 tranches left)
+
+
+def test_continue_tranche_plan_abandons_when_ticker_no_longer_passes_screen(logger):
+    prices = _price_series(300, daily_sigma=0.002, seed=11)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": _flat_iv(300)}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    plan = TranchePlan(total_qty=3, tranche_qtys=[1, 1, 1], expiration=next_weekly_expiration(as_of), multiplier=3.0)
+    strategy.state["SPY"].tranche_plan = plan
+
+    strategy._continue_tranche_plan(engine, "SPY", as_of, passed=set())  # SPY no longer passing
+
+    assert strategy.state["SPY"].tranche_plan is None
+    assert strategy.state["SPY"].open_trade_ids == []
+
+
+def test_continue_tranche_plan_abandons_when_vrp_spread_turns_non_positive(logger):
+    prices = _price_series(300, daily_sigma=0.05, seed=6)  # loud realized vol
+    ivs = _flat_iv(300, level=0.05)  # spread <= 0 by the time we continue
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    plan = TranchePlan(total_qty=3, tranche_qtys=[1, 1, 1], expiration=next_weekly_expiration(as_of), multiplier=3.0)
+    strategy.state["SPY"].tranche_plan = plan
+
+    strategy._continue_tranche_plan(engine, "SPY", as_of, passed={"SPY"})
+
+    assert strategy.state["SPY"].tranche_plan is None
+    assert strategy.state["SPY"].open_trade_ids == []
+
+
+# -- full on_bar dynamic-sizing integration --------------------------------------
+
+
+def test_on_bar_dynamic_sizing_disabled_preserves_flat_baseline_behavior(monkeypatch, logger):
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", False)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    prices = _price_series(300, daily_sigma=0.002, seed=11)
+    ivs = _iv_series_high_history_recent_step_down(300)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    strategy.on_bar(engine, prices.index[280])
+
+    trades = logger.get_trades(mode="backtest")
+    assert len(trades) == 1
+    assert trades.iloc[0]["structure"] == "short_strangle"
+    assert trades.iloc[0]["size_multiplier"] == pytest.approx(1.0)
+
+
+def test_on_bar_dynamic_sizing_stages_tranches_across_consecutive_days(monkeypatch, logger):
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", True)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    prices = _price_series(300, daily_sigma=0.002, seed=11)  # quiet realized vol
+    # elevated IV history with a recent step-down to 0.25: passes the existing
+    # VRP screen (mean_vrp > 0, iv_percentile < 80) *and* lands VRP_Spread
+    # (0.25 - quiet RV) comfortably >= 0.15 -> multiplier caps at 3x -> iron condor
+    ivs = _iv_series_high_history_recent_step_down(300)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    # sanity-check the scenario really does pass the screen and land at the 3x cap before relying on it
+    as_of0 = prices.index[280]
+    screen = strategy.screen_universe(as_of0)
+    assert "SPY" in set(screen.loc[screen["passed"], "ticker"])
+    rv_series = vrp_screen.realized_vol(prices, window=config.VRP_SIZING_RV_WINDOW_DAYS)
+    rolling_rv = float(rv_series[rv_series.index <= pd.Timestamp(as_of0)].dropna().iloc[-1])
+    assert vrp_sizing.compute_size_multiplier(vrp_sizing.compute_vrp_spread(0.25, rolling_rv)) == pytest.approx(3.0)
+
+    trading_days = prices.index[280:283]  # 3 consecutive days, matching ETF_TRANCHE_COUNT
+    for d in trading_days:
+        strategy.on_bar(engine, d)
+
+    trades = logger.get_trades(mode="backtest")
+    assert len(trades) == 3  # tranche_quantities(3) == [1, 1, 1] -- one trade entered per day
+    assert set(trades["structure"]) == {"iron_condor"}
+    assert all(m == pytest.approx(3.0) for m in trades["size_multiplier"])
+    assert strategy.state["SPY"].tranche_plan is None  # plan completed
+    assert len(strategy.state["SPY"].open_trade_ids) == 3
 
     assert strategy.state["SPY"].rotation_count == 0
     assert strategy.state["SPY"].open_trade_ids

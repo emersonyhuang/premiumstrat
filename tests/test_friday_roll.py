@@ -230,3 +230,120 @@ def test_etf_premium_with_roll_reenters_automatically_across_a_multiday_run(monk
 
     trades = logger.get_trades(mode="backtest")
     assert len(trades) >= 2  # the original entry plus at least one roll
+
+
+# -- iron condor closing (multi-leg, generic short/long handling) ----------------
+
+
+def _wide_chain():
+    # includes 5-delta wing strikes, unlike _standard_chain()'s 2 rows
+    rows = [
+        _chain_row(520.0, "CALL", 0.20),
+        _chain_row(480.0, "PUT", -0.20),
+        _chain_row(540.0, "CALL", 0.05),
+        _chain_row(460.0, "PUT", -0.05),
+    ]
+    return pd.DataFrame(rows, columns=CHAIN_COLUMNS)
+
+
+def test_close_expiring_position_iron_condor_settles_long_wings_at_intrinsic(monkeypatch, logger):
+    monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _wide_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    as_of = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", as_of, iron_condor=True)
+    trade_id, proposal = strategy.state["SPY"].open_trade_ids[0], strategy.state["SPY"].proposals[0]
+    assert proposal.structure == "iron_condor"
+    credit = proposal.credit_received
+
+    # spot breaches the short call (520) but stays well inside the long wing (540)
+    realized_pnl = friday_roll.close_expiring_position(engine, trade_id, proposal, "close_call", spot=530.0, as_of_date=as_of)
+
+    # the short call costs money to close, the long call wing is worthless at 530 (< 540),
+    # the short/long puts both expire worthless -- net effect strictly worse than keeping full credit
+    assert realized_pnl < credit
+    trades = logger.get_trades(mode="backtest")
+    assert trades.iloc[0]["exit_reason"] == "rolled"
+
+
+def test_close_expiring_position_iron_condor_long_wing_pays_out_when_itm(monkeypatch, logger, tmp_path):
+    """
+    An iron condor's protective wing should sharply slow the rate of further
+    loss once the underlying moves past it — a 10-point move fully inside the
+    520/540 "at risk" zone (where the wing is still worthless) costs roughly
+    the full slippage-adjusted intrinsic move; an equal 10-point move already
+    well past the 540 wing should cost far less, since the long wing gains
+    almost exactly what the short call loses (the two aren't billed identical
+    fill mechanics — the short leg is actively closed with slippage, the long
+    wing just settles at intrinsic — so the offset isn't pixel-perfect, but it
+    must still be dramatically smaller than the unprotected zone's growth).
+    """
+    monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _wide_chain())
+    as_of = prices["SPY"].index[40]
+
+    def _pnl_at(spot, db_name):
+        lg = TradeLogger(db_path=tmp_path / db_name)
+        eng = BacktestEngine(ds, lg, starting_net_liq=1_000_000.0)
+        strat = EtfPremiumStrategy(ds)
+        strat.enter_position(eng, "SPY", as_of, iron_condor=True)
+        trade_id, proposal = strat.state["SPY"].open_trade_ids[0], strat.state["SPY"].proposals[0]
+        pnl = friday_roll.close_expiring_position(eng, trade_id, proposal, "close_call", spot=spot, as_of_date=as_of)
+        lg.close()
+        return pnl
+
+    # both inside the uncapped zone (short strike 520 < spot < wing 540) -- wing is worthless at both points
+    pnl_525 = _pnl_at(525.0, "a.sqlite3")
+    pnl_535 = _pnl_at(535.0, "b.sqlite3")
+    uncapped_delta = abs(pnl_535 - pnl_525)
+
+    # both well past the wing (540) -- wing gains should nearly offset the short call's further losses
+    pnl_585 = _pnl_at(585.0, "c.sqlite3")
+    pnl_595 = _pnl_at(595.0, "d.sqlite3")
+    capped_delta = abs(pnl_595 - pnl_585)
+
+    assert capped_delta < uncapped_delta / 5  # dramatically smaller loss growth once the wing engages
+
+
+# -- dynamic-sizing reentry through the Friday roll -------------------------------
+
+
+def test_run_friday_roll_reenters_via_dynamic_sizing_when_enabled(monkeypatch, logger):
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", True)
+
+    prices = {"SPY": _price_series(300, daily_sigma=0.002)}  # quiet realized vol
+    # elevated IV history with a recent step-down keeps the existing screen
+    # passing (mean_vrp > 0, iv_percentile < 80) while landing VRP_Spread well
+    # past the 0.15 cap -> multiplier=3x -> guarantees a nonzero first tranche
+    # and triggers the iron-condor conversion (needs _wide_chain()'s wing strikes)
+    ivs = {"SPY": pd.Series(0.35, index=prices["SPY"].index)}
+    ivs["SPY"].iloc[270:] = 0.25
+
+    entry_date = prices["SPY"].index[280]
+    expiration_date = prices["SPY"].index[287].date()
+    spot_override = {entry_date.date(): 500.0, expiration_date: 500.0}
+    ds = FakeDataSource(prices, ivs, _wide_chain(), spot_override=spot_override)
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    # flat-sized initial position (dynamic sizing wasn't consulted for this
+    # helper call, matching how build_order/enter_position is used directly in tests)
+    strategy.enter_position(engine, "SPY", entry_date)
+    strategy.state["SPY"].expiration = expiration_date
+    strategy.state["SPY"].rotation_count = 0
+
+    results = friday_roll.run_friday_roll(engine, strategy, expiration_date, mode="backtest")
+
+    assert results[0]["reentered_trade_id"] is not None
+    state = strategy.state["SPY"]
+    assert state.open_trade_ids
+    assert state.proposals[0].structure == "iron_condor"
+    assert state.proposals[0].size_multiplier == pytest.approx(3.0)
