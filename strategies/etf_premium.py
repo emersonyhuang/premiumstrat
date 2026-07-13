@@ -16,13 +16,17 @@ never branches on which one it was given.
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 import config
+from backtest.data_loader import IV_PROXY_SYMBOL_MAP
 from gateway.chain_parser import select_by_delta
 from strategies import vrp_screen
 from risk.bankroll import Leg, TradeProposal
+
+logger = logging.getLogger(__name__)
 
 
 def _to_date(value) -> date:
@@ -79,6 +83,15 @@ class EtfPremiumStrategy:
     def screen_universe(self, as_of_date):
         price_data, iv_data = {}, {}
         for ticker in config.ETF_BASKET:
+            if ticker not in IV_PROXY_SYMBOL_MAP:
+                # Tickers with no configured IV proxy (see IV_PROXY_SYMBOL_MAP)
+                # have no IV cache file to load — get_iv_series would raise
+                # DataNotFoundError. Skip them here rather than crash the whole
+                # universe screen over one unconfigured ticker.
+                logger.debug(
+                    "Skipping ticker from universe screen due to missing IV configuration: %s", ticker
+                )
+                continue
             price_data[ticker] = self.data_source.get_price_series(ticker)
             iv_data[ticker] = self.data_source.get_iv_series(ticker)
         return vrp_screen.run_screen(price_data, iv_data, as_of_date=as_of_date)

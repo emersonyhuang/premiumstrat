@@ -85,6 +85,45 @@ def _flat_iv(n, level=0.20, start="2024-01-02"):
     return pd.Series(level, index=pd.bdate_range(start=start, periods=n))
 
 
+# -- screen_universe --------------------------------------------------------------
+
+
+def test_screen_universe_skips_ticker_without_iv_proxy_mapping(monkeypatch, caplog):
+    from strategies.etf_premium import EtfPremiumStrategy as EPS
+
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY", "IWM"])
+    monkeypatch.setattr(f"{EPS.__module__}.IV_PROXY_SYMBOL_MAP", {"SPY": "^VIX"})
+
+    # IWM has no iv_series entry at all — if screen_universe tried to fetch it
+    # anyway, this FakeDataSource would raise KeyError (standing in for the
+    # real HistoricalDataSource's DataNotFoundError when no IV cache file
+    # exists for an unconfigured ticker).
+    prices = {"SPY": _price_series(300), "IWM": _price_series(300, seed=2)}
+    ivs = {"SPY": _flat_iv(300)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+
+    with caplog.at_level("DEBUG", logger=EPS.__module__):
+        screen = strategy.screen_universe(as_of_date=date(2024, 6, 3))
+
+    assert "IWM" not in set(screen["ticker"])
+    assert "SPY" in set(screen["ticker"])
+    assert any("Skipping ticker" in message and "IWM" in message for message in caplog.messages)
+
+
+def test_screen_universe_raises_when_mapped_ticker_is_missing_iv_data(monkeypatch):
+    # SPY *is* configured (has a proxy entry) but its IV data is missing —
+    # this should still fail loudly, not be silently skipped, since that would
+    # hide a real "forgot to run download-data" mistake.
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    prices = {"SPY": _price_series(300)}
+    ds = FakeDataSource(prices, {}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+
+    with pytest.raises(KeyError):
+        strategy.screen_universe(as_of_date=date(2024, 6, 3))
+
+
 # -- next_weekly_expiration -----------------------------------------------------
 
 
