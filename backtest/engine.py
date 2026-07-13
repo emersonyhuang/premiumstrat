@@ -115,6 +115,7 @@ class BacktestEngine:
             entry_iv=entry_iv,
             entry_delta=entry_delta,
             credit_received=proposal.credit_received,
+            size_multiplier=proposal.size_multiplier,
             mode="backtest",
         )
         return proposal.trade_id

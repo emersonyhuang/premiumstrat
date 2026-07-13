@@ -95,6 +95,28 @@ BACKTEST_MODELED_STDEV_RANGE = 3.0  # modeled strikes span spot +/- this many 1-
 BACKTEST_RISK_FREE_RATE = 0.0
 BACKTEST_DIVIDEND_YIELD = 0.0
 
+# --- Dynamic VRP-driven position sizing (opt-in; OFF preserves the flat
+# 1-contract, single-shot baseline exactly, so a "backtest report" run before
+# and after flipping this flag is a valid scaled-vs-baseline comparison) ---
+ETF_DYNAMIC_SIZING_ENABLED = False
+VRP_SIZING_RV_WINDOW_DAYS = 30  # rolling realized-vol window for VRP_Spread; distinct from REALIZED_VOL_WINDOW_DAYS/IV_RV_MATURITY_DAYS used elsewhere
+VRP_SIZING_BASELINE_SPREAD = 0.05  # VRP_Spread at/below which sizing stays at 1x (and above 0, or the trade is skipped)
+VRP_SIZING_MAX_SPREAD = 0.15  # VRP_Spread at which the multiplier reaches VRP_SIZING_MAX_MULTIPLIER
+VRP_SIZING_MAX_MULTIPLIER = 3.0
+VRP_SIZING_IRON_CONDOR_THRESHOLD = 1.5  # multiplier above which a naked strangle converts to a defined-risk iron condor
+VRP_SIZING_WING_DELTA = 0.05  # target delta for the iron condor's long protective wings
+ETF_TRANCHE_COUNT = 3
+ETF_TRANCHE_WEIGHTS = [0.34, 0.33, 0.33]  # must sum to 1.0 and have ETF_TRANCHE_COUNT entries
+
+if len(ETF_TRANCHE_WEIGHTS) != ETF_TRANCHE_COUNT:
+    raise ValueError("ETF_TRANCHE_WEIGHTS must have exactly ETF_TRANCHE_COUNT entries")
+if abs(sum(ETF_TRANCHE_WEIGHTS) - 1.0) > 1e-9:
+    raise ValueError(f"ETF_TRANCHE_WEIGHTS must sum to 1.0, got {sum(ETF_TRANCHE_WEIGHTS)}")
+if not (0 < VRP_SIZING_BASELINE_SPREAD < VRP_SIZING_MAX_SPREAD):
+    raise ValueError("VRP_SIZING_BASELINE_SPREAD must be > 0 and < VRP_SIZING_MAX_SPREAD")
+if VRP_SIZING_MAX_MULTIPLIER < 1.0:
+    raise ValueError("VRP_SIZING_MAX_MULTIPLIER must be >= 1.0")
+
 # --- Kill switch ---
 STOP_SENTINEL_PATH = "control/STOP"
 

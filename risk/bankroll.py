@@ -38,6 +38,7 @@ class TradeProposal:
     contract_multiplier: float = 100.0
     max_theoretical_loss: float | None = None  # set directly for defined-risk structures;
     # if None, risk is computed via the stress scenario in stress_loss()
+    size_multiplier: float = 1.0  # VRP-driven sizing multiplier that produced this proposal's qty (see risk/vrp_sizing.py); 1.0 for flat-sizing (dynamic sizing disabled)
 
 
 @dataclass

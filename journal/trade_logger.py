@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS trades (
     exit_price REAL,
     exit_reason TEXT,
     realized_pnl REAL,
+    size_multiplier REAL DEFAULT 1.0,
     mode TEXT NOT NULL CHECK (mode IN ('backtest', 'paper'))
 );
 """
@@ -64,8 +65,20 @@ class TradeLogger:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path)
         self._conn.execute(TRADES_SCHEMA)
+        self._migrate_add_size_multiplier_column()
         self._conn.execute(DECISIONS_SCHEMA)
         self._conn.commit()
+
+    def _migrate_add_size_multiplier_column(self) -> None:
+        """
+        A trades.sqlite3 file created before size_multiplier existed won't get
+        it from CREATE TABLE IF NOT EXISTS (that's a no-op once the table
+        already exists) — add it here so older on-disk journals keep working.
+        """
+        columns = [row[1] for row in self._conn.execute("PRAGMA table_info(trades)").fetchall()]
+        if "size_multiplier" not in columns:
+            self._conn.execute("ALTER TABLE trades ADD COLUMN size_multiplier REAL DEFAULT 1.0")
+            self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -91,6 +104,7 @@ class TradeLogger:
         entry_delta: float | None,
         credit_received: float | None,
         mode: str,
+        size_multiplier: float = 1.0,
     ) -> None:
         if mode not in ("backtest", "paper"):
             raise ValueError(f"mode must be 'backtest' or 'paper', got {mode!r}")
@@ -98,8 +112,8 @@ class TradeLogger:
             """
             INSERT INTO trades (
                 trade_id, strategy, underlying, structure, entry_ts, expiration,
-                strikes, entry_iv, entry_delta, credit_received, mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                strikes, entry_iv, entry_delta, credit_received, size_multiplier, mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trade_id,
@@ -112,6 +126,7 @@ class TradeLogger:
                 entry_iv,
                 entry_delta,
                 credit_received,
+                size_multiplier,
                 mode,
             ),
         )

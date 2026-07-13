@@ -172,6 +172,16 @@ def test_enter_trade_approved_books_paper_trade(logger):
     assert trade_id == "t1"
     trades = logger.get_trades(mode="paper")
     assert len(trades) == 1
+    assert trades.iloc[0]["size_multiplier"] == pytest.approx(1.0)
+
+
+def test_enter_trade_persists_proposal_size_multiplier(logger):
+    engine = _paper_engine(logger)
+    proposal = _cheap_proposal()
+    proposal.size_multiplier = 1.7
+    engine.enter_trade(proposal, entry_ts="2025-01-01T00:00:00", strategy_name="etf_premium")
+    trades = logger.get_trades(mode="paper")
+    assert trades.iloc[0]["size_multiplier"] == pytest.approx(1.7)
 
 
 def test_enter_trade_rejected_by_bankroll_not_booked(logger):

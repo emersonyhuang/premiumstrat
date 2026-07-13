@@ -54,6 +54,17 @@ def test_enter_trade_approved_updates_journal_and_portfolio_risk(logger):
     trades = logger.get_trades(mode="backtest")
     assert len(trades) == 1
     assert trades.iloc[0]["exit_ts"] is None
+    assert trades.iloc[0]["size_multiplier"] == pytest.approx(1.0)
+
+
+def test_enter_trade_persists_proposal_size_multiplier(logger):
+    engine = BacktestEngine(DummyDataSource(), logger, starting_net_liq=1_000_000.0)
+    proposal = _cheap_proposal()
+    proposal.size_multiplier = 2.0
+    engine.enter_trade(proposal, entry_ts="2025-01-01T00:00:00", strategy_name="etf_premium")
+
+    trades = logger.get_trades(mode="backtest")
+    assert trades.iloc[0]["size_multiplier"] == pytest.approx(2.0)
 
 
 def test_enter_trade_rejected_by_bankroll_not_booked(logger):
