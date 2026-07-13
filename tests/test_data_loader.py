@@ -169,14 +169,15 @@ def test_historical_data_source_prefers_real_historical_chain_when_present(tmp_p
     assert ds.chain_source_counts["MODELED"] == 0
 
 
-# -- download_backtest_data (quote-only Moomoo gateway backfill) -----------------
+# -- download_backtest_data (Moomoo prices + yfinance IV proxy backfill) --------
 
 
 class FakeDownloadClient:
     """
-    Duck-types the two MoomooClient methods download_backtest_data calls.
-    Configurable per-code behavior so tests can simulate success/empty/failure
-    without mocking the real moomoo SDK (that's covered in test_moomoo_client.py).
+    Duck-types the two MoomooClient methods download_backtest_data calls for the
+    price side. Configurable per-code behavior so tests can simulate
+    success/empty/failure without mocking the real moomoo SDK (that's covered
+    in test_moomoo_client.py).
     """
 
     def __init__(self, kline_by_code=None, raise_for_codes=None, quota_raises=False):
@@ -206,21 +207,51 @@ def _kline_df(code, dates, closes):
     return pd.DataFrame({"code": [code] * len(dates), "time_key": dates, "close": closes})
 
 
-def test_download_backtest_data_writes_price_and_iv_proxy_csvs(tmp_path):
+class FakeYfDownload:
+    """
+    Stand-in for yfinance.download(), shaped like the real thing (a
+    MultiIndex-column DataFrame, levels ['Price', 'Ticker']) so
+    _yf_close_to_iv_csv is exercised against realistic input, without any
+    tests making a real network call to Yahoo Finance.
+    """
+
+    def __init__(self, data_by_symbol=None, raise_for_symbols=None):
+        self.data_by_symbol = data_by_symbol or {}
+        self.raise_for_symbols = raise_for_symbols or set()
+        self.requested_symbols = []
+
+    def __call__(self, symbol, start=None, end=None, progress=None):
+        self.requested_symbols.append(symbol)
+        if symbol in self.raise_for_symbols:
+            raise RuntimeError(f"simulated yfinance failure for {symbol}")
+        return self.data_by_symbol.get(symbol, pd.DataFrame())
+
+
+def _yf_df(symbol, dates, closes):
+    df = pd.DataFrame({"Close": closes}, index=pd.to_datetime(dates))
+    df.index.name = "Date"
+    df.columns = pd.MultiIndex.from_product([["Close"], [symbol]], names=["Price", "Ticker"])
+    return df
+
+
+def test_download_backtest_data_writes_price_and_iv_proxy_csvs(tmp_path, monkeypatch):
     client = FakeDownloadClient(
-        kline_by_code={
-            "US.SPY": _kline_df("US.SPY", ["2024-01-02", "2024-01-03"], [470.0, 472.5]),
-            "US.VIX": _kline_df("US.VIX", ["2024-01-02", "2024-01-03"], [13.5, 14.0]),
-        }
+        kline_by_code={"US.SPY": _kline_df("US.SPY", ["2024-01-02", "2024-01-03"], [470.0, 472.5])}
     )
+    fake_yf = FakeYfDownload(
+        data_by_symbol={"^VIX": _yf_df("^VIX", ["2024-01-02", "2024-01-03"], [13.5, 14.0])}
+    )
+    monkeypatch.setattr("yfinance.download", fake_yf)
+
     logs = []
     results = data_loader.download_backtest_data(
         client, ["SPY"], "2024-01-01", "2024-01-05", cache_dir=tmp_path, log=logs.append
     )
 
     assert results == {"prices": {"SPY": "ok"}, "iv": {"SPY": "ok"}}
+    assert fake_yf.requested_symbols == ["^VIX"]
 
-    # bare-ticker filenames regardless of the "US."-prefixed code used for the API call
+    # bare-ticker filenames regardless of the "US."-prefixed code used for the Moomoo call
     price_df = pd.read_csv(tmp_path / "prices" / "SPY.csv")
     assert list(price_df.columns) == ["date", "close"]
     assert list(price_df["close"]) == [470.0, 472.5]
@@ -229,12 +260,15 @@ def test_download_backtest_data_writes_price_and_iv_proxy_csvs(tmp_path):
     assert list(iv_df.columns) == ["date", "iv"]
     assert iv_df["iv"].iloc[0] == pytest.approx(0.135)  # 13.5 / 100
     assert any("quota" in line for line in logs)
+    assert any("yfinance" in line for line in logs)
 
 
-def test_download_backtest_data_prefixes_bare_tickers_with_us_market_code(tmp_path):
+def test_download_backtest_data_prefixes_bare_tickers_with_us_market_code(tmp_path, monkeypatch):
     client = FakeDownloadClient(
         kline_by_code={"US.SPY": _kline_df("US.SPY", ["2024-01-02"], [470.0])}
     )
+    monkeypatch.setattr("yfinance.download", FakeYfDownload())  # SPY has an IV proxy entry; must not hit the real network
+
     data_loader.download_backtest_data(client, ["SPY"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
 
     # the Moomoo API call must use the market-qualified code...
@@ -245,6 +279,7 @@ def test_download_backtest_data_prefixes_bare_tickers_with_us_market_code(tmp_pa
 
 
 def test_download_backtest_data_does_not_double_prefix_an_already_qualified_ticker(tmp_path):
+    # "HK.00700" has no IV_PROXY_SYMBOL_MAP entry, so this never touches yfinance
     client = FakeDownloadClient(
         kline_by_code={"HK.00700": _kline_df("HK.00700", ["2024-01-02"], [300.0])}
     )
@@ -254,6 +289,8 @@ def test_download_backtest_data_does_not_double_prefix_an_already_qualified_tick
 
 
 def test_download_backtest_data_skips_iv_for_ticker_without_proxy_mapping(tmp_path):
+    # "XLE" has no IV_PROXY_SYMBOL_MAP entry (verified via live yfinance to return no
+    # usable data — see the comment above the map), so this never touches yfinance either
     client = FakeDownloadClient(kline_by_code={"US.XLE": _kline_df("US.XLE", ["2024-01-02"], [85.0])})
     results = data_loader.download_backtest_data(client, ["XLE"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
 
@@ -263,6 +300,8 @@ def test_download_backtest_data_skips_iv_for_ticker_without_proxy_mapping(tmp_pa
 
 
 def test_download_backtest_data_handles_price_fetch_failure_without_crashing(tmp_path):
+    # SPY's price fetch fails and `continue`s before ever reaching the IV proxy
+    # step, and XLE has no IV proxy entry — so, again, no yfinance call here
     client = FakeDownloadClient(raise_for_codes={"US.SPY"})
     results = data_loader.download_backtest_data(client, ["SPY", "XLE"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
 
@@ -272,7 +311,8 @@ def test_download_backtest_data_handles_price_fetch_failure_without_crashing(tmp
     assert client.requested_codes[-1] == "US.XLE"
 
 
-def test_download_backtest_data_handles_empty_kline(tmp_path):
+def test_download_backtest_data_handles_empty_kline(tmp_path, monkeypatch):
+    monkeypatch.setattr("yfinance.download", FakeYfDownload())  # an empty price result still reaches the IV step
     client = FakeDownloadClient(kline_by_code={})  # every code returns an empty frame by default
     results = data_loader.download_backtest_data(client, ["SPY"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
 
@@ -280,7 +320,8 @@ def test_download_backtest_data_handles_empty_kline(tmp_path):
     assert not (tmp_path / "prices" / "SPY.csv").exists()
 
 
-def test_download_backtest_data_continues_when_quota_query_fails(tmp_path):
+def test_download_backtest_data_continues_when_quota_query_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr("yfinance.download", FakeYfDownload())
     client = FakeDownloadClient(
         kline_by_code={"US.SPY": _kline_df("US.SPY", ["2024-01-02"], [470.0])}, quota_raises=True
     )
@@ -289,23 +330,50 @@ def test_download_backtest_data_continues_when_quota_query_fails(tmp_path):
     assert results["prices"]["SPY"] == "ok"
 
 
-def test_download_backtest_data_respects_custom_iv_proxy_map(tmp_path):
-    client = FakeDownloadClient(
-        kline_by_code={
-            "US.XLE": _kline_df("US.XLE", ["2024-01-02"], [85.0]),
-            "US.OVX": _kline_df("US.OVX", ["2024-01-02"], [30.0]),
-        }
-    )
+def test_download_backtest_data_respects_custom_iv_proxy_map(tmp_path, monkeypatch):
+    client = FakeDownloadClient(kline_by_code={"US.XLE": _kline_df("US.XLE", ["2024-01-02"], [85.0])})
+    fake_yf = FakeYfDownload(data_by_symbol={"^OVX": _yf_df("^OVX", ["2024-01-02"], [30.0])})
+    monkeypatch.setattr("yfinance.download", fake_yf)
+
     results = data_loader.download_backtest_data(
-        client, ["XLE"], "2024-01-01", "2024-01-05", cache_dir=tmp_path, iv_proxy_map={"XLE": "US.OVX"}
+        client, ["XLE"], "2024-01-01", "2024-01-05", cache_dir=tmp_path, iv_proxy_map={"XLE": "^OVX"}
     )
     assert results["iv"]["XLE"] == "ok"
+    assert fake_yf.requested_symbols == ["^OVX"]
     iv_df = pd.read_csv(tmp_path / "iv" / "XLE.csv")
     assert iv_df["iv"].iloc[0] == pytest.approx(0.30)
 
 
-def test_iv_proxy_symbol_map_values_are_all_us_prefixed():
-    assert all(code.startswith("US.") for code in data_loader.IV_PROXY_SYMBOL_MAP.values())
+def test_download_backtest_data_iv_proxy_handles_yfinance_failure_without_crashing(tmp_path, monkeypatch):
+    client = FakeDownloadClient(kline_by_code={"US.SPY": _kline_df("US.SPY", ["2024-01-02"], [470.0])})
+    fake_yf = FakeYfDownload(raise_for_symbols={"^VIX"})
+    monkeypatch.setattr("yfinance.download", fake_yf)
+
+    results = data_loader.download_backtest_data(client, ["SPY"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
+
+    assert results["prices"]["SPY"] == "ok"  # a yfinance failure must not affect the (already-succeeded) price side
+    assert results["iv"]["SPY"] == "failed"
+    assert not (tmp_path / "iv" / "SPY.csv").exists()
+
+
+def test_download_backtest_data_iv_proxy_handles_empty_yfinance_result(tmp_path, monkeypatch):
+    client = FakeDownloadClient(kline_by_code={"US.SPY": _kline_df("US.SPY", ["2024-01-02"], [470.0])})
+    monkeypatch.setattr("yfinance.download", FakeYfDownload())  # every symbol returns an empty frame by default
+
+    results = data_loader.download_backtest_data(client, ["SPY"], "2024-01-01", "2024-01-05", cache_dir=tmp_path)
+
+    assert results["iv"]["SPY"] == "empty"
+    assert not (tmp_path / "iv" / "SPY.csv").exists()
+
+
+def test_iv_proxy_symbol_map_values_are_all_yahoo_index_notation():
+    assert all(code.startswith("^") for code in data_loader.IV_PROXY_SYMBOL_MAP.values())
+
+
+def test_iv_proxy_symbol_map_only_includes_verified_working_tickers():
+    # Deliberately excludes IWM/EEM/XLE/XLF/XLK/FXE — checked live against
+    # yfinance and found to return empty, 404, or (^EVZ) silently stale data.
+    assert set(data_loader.IV_PROXY_SYMBOL_MAP) == {"SPY", "QQQ", "GLD", "TLT"}
 
 
 def test_to_moomoo_code_prefixes_bare_ticker():
@@ -315,3 +383,26 @@ def test_to_moomoo_code_prefixes_bare_ticker():
 def test_to_moomoo_code_leaves_already_qualified_code_untouched():
     assert data_loader._to_moomoo_code("US.VIX") == "US.VIX"
     assert data_loader._to_moomoo_code("HK.00700") == "HK.00700"
+
+
+def test_yf_close_to_iv_csv_handles_multiindex_columns(tmp_path):
+    df = _yf_df("^VIX", ["2024-01-02", "2024-01-03"], [13.5, 14.0])
+    out_path = tmp_path / "iv" / "SPY.csv"
+    n = data_loader._yf_close_to_iv_csv(df, out_path, scale=0.01)
+
+    assert n == 2
+    result = pd.read_csv(out_path)
+    assert list(result.columns) == ["date", "iv"]
+    assert result["iv"].iloc[0] == pytest.approx(0.135)
+    assert result["iv"].iloc[1] == pytest.approx(0.14)
+
+
+def test_yf_close_to_iv_csv_handles_flat_close_column(tmp_path):
+    # defends against a yfinance version that returns flat (non-MultiIndex) columns
+    df = pd.DataFrame({"Close": [13.5, 14.0]}, index=pd.to_datetime(["2024-01-02", "2024-01-03"]))
+    out_path = tmp_path / "iv" / "SPY.csv"
+    n = data_loader._yf_close_to_iv_csv(df, out_path, scale=0.01)
+
+    assert n == 2
+    result = pd.read_csv(out_path)
+    assert result["iv"].iloc[0] == pytest.approx(0.135)

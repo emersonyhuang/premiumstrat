@@ -79,6 +79,7 @@ def test_cmd_download_data_end_to_end_against_mocked_gateway(tmp_path, monkeypat
     import moomoo
 
     requested_codes = []
+    requested_yf_symbols = []
 
     class FakeQuoteCtx:
         def __init__(self, host=None, port=None):
@@ -86,9 +87,7 @@ def test_cmd_download_data_end_to_end_against_mocked_gateway(tmp_path, monkeypat
 
         def request_history_kline(self, code, start=None, end=None, ktype=None, autype=None, max_count=None, page_req_key=None):
             requested_codes.append(code)
-            if code == "US.VIX":
-                df = pd.DataFrame({"code": ["US.VIX"], "time_key": ["2024-01-02"], "close": [14.0]})
-            elif code == "US.XLE":
+            if code == "US.XLE":
                 df = pd.DataFrame({"code": ["US.XLE"], "time_key": ["2024-01-02"], "close": [85.0]})
             else:
                 df = pd.DataFrame({"code": [code, code], "time_key": ["2024-01-02", "2024-01-03"], "close": [480.0, 482.0]})
@@ -102,11 +101,21 @@ def test_cmd_download_data_end_to_end_against_mocked_gateway(tmp_path, monkeypat
 
     monkeypatch.setattr(moomoo, "OpenQuoteContext", FakeQuoteCtx)
 
+    def fake_yf_download(symbol, start=None, end=None, progress=None):
+        requested_yf_symbols.append(symbol)
+        yf_df = pd.DataFrame({"Close": [14.0]}, index=pd.to_datetime(["2024-01-02"]))
+        yf_df.columns = pd.MultiIndex.from_product([["Close"], [symbol]], names=["Price", "Ticker"])
+        return yf_df
+
+    monkeypatch.setattr("yfinance.download", fake_yf_download)
+
     result = alpha_bot_engine.cmd_download_data(argparse_ns(start="2024-01-01", end="2024-01-05"))
     assert result == 0
 
-    # the Moomoo API must always be called with the "US."-qualified code...
-    assert set(requested_codes) == {"US.SPY", "US.XLE", "US.VIX"}
+    # prices always go through Moomoo with the "US."-qualified code...
+    assert set(requested_codes) == {"US.SPY", "US.XLE"}
+    # ...while the IV proxy (SPY only — XLE has no map entry) goes through yfinance
+    assert requested_yf_symbols == ["^VIX"]
 
     out = capsys.readouterr().out
     assert "SPY: ok" in out
@@ -149,6 +158,9 @@ def test_cmd_download_data_closes_dangling_connection_from_a_previous_call_first
             pass
 
     monkeypatch.setattr(moomoo, "OpenQuoteContext", FakeQuoteCtx)
+    # SPY has a real IV_PROXY_SYMBOL_MAP entry now; keep this test focused on
+    # connection lifecycle, not IV data, and avoid a real network call.
+    monkeypatch.setattr("yfinance.download", lambda *a, **k: pd.DataFrame())
 
     # Simulate a prior call in this process that opened a connection and never
     # closed it (crash, bug, whatever) — it must be there before this command runs...

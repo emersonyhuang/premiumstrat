@@ -18,10 +18,15 @@ reports can show what fraction of results rest on modeled vs. historical prices.
 populates the local price cache from your own already-installed Moomoo OpenD
 gateway (quote-only — it never touches a trade context) and, for the handful of
 underlyings with a well-known correlated volatility index (see
-IV_PROXY_SYMBOL_MAP), a real published index level as an IV *proxy*. That proxy
-is not a genuine 30-day constant-maturity option-implied-vol series, and it is
-not available at all for tickers without an entry in the map — those still need
-their own IV history.
+IV_PROXY_SYMBOL_MAP), a real published index level pulled from Yahoo Finance
+(via `yfinance`) as an IV *proxy*. That proxy is not a genuine 30-day
+constant-maturity option-implied-vol series, and it is not available at all for
+tickers without an entry in the map — those still need their own IV history.
+
+IV_PROXY_SYMBOL_MAP is deliberately short: several plausible-looking Cboe
+sector-vol tickers were checked directly against `yfinance` before being added
+here, and most came back empty, 404, or (worse) silently stale — see the
+comment above the map for exactly what was tried and rejected, and why.
 """
 from __future__ import annotations
 
@@ -288,35 +293,42 @@ class HistoricalDataSource:
         return modeled
 
 
-# -- backtest cache population from a live Moomoo gateway ----------------------
+# -- backtest cache population: prices from Moomoo, IV proxy from Yahoo Finance --
 
-# Well-known volatility-index proxies for underlyings that have one. This is a
-# real, published index level standing in for a genuine 30-day constant-maturity
-# option-implied-vol series — a documented approximation, not a fabricated
-# number — and it is deliberately NOT exhaustive. Tickers with no entry here
-# (e.g. sector/country ETFs without a dedicated CBOE-style vol index) get no IV
-# file from this routine and still need their own IV history supplied.
+# Well-known volatility-index proxies for underlyings that have one, pulled from
+# Yahoo Finance (standard "^" index notation) via yfinance — a real, published
+# index level standing in for a genuine 30-day constant-maturity option-implied-
+# vol series (a documented approximation, not a fabricated number).
 #
-# Note on TLT: CBOE discontinued the TYVIX (10-year Treasury vol) index in
-# March 2020. ICE BofA MOVE Index is used here instead as the standard bond-vol
-# benchmark; swap it if your Moomoo listings differ.
+# This map is short on purpose. Every plausible sector/country-ETF vol ticker
+# was checked with a live yf.download() call before deciding whether to include
+# it, rather than assumed from a naming pattern. Results as of this writing:
+#   - "^VXXLF" (XLF), "^VXXLK" (XLK): HTTP 404 — not real Yahoo tickers at all.
+#   - "^RVX" (IWM), "^VXEEM" (EEM), "^VXXLE" (XLE): resolve, but yfinance
+#     returns an empty frame for any date range tried, including well before
+#     Cboe's 2022 cessation of VXXLE — Yahoo simply doesn't carry the data.
+#   - "^EVZ" (FXE): returns real historical data, but Cboe ceased the index in
+#     early 2025 and Yahoo's series stops dead at 2025-03-05 — i.e. it would
+#     report "ok" while silently missing over a year of recent history. Left
+#     out rather than risk that being mistaken for current data.
+# IWM/EEM/XLE/XLF/XLK/FXE therefore have no entry and get no IV file from this
+# routine (logged as "skipped") — supply their IV history yourself.
 #
-# Exact security codes depend on Moomoo's symbol conventions and your account's
-# market data permissions for indices — verify a code resolves (e.g. via
-# get_market_snapshot) before relying on it if downloads come back empty.
+# Note on TLT: Cboe discontinued the TYVIX (10-year Treasury vol) index in
+# March 2020. ICE BofA's MOVE Index is used here instead as the standard
+# bond-vol benchmark.
 IV_PROXY_SYMBOL_MAP: dict[str, str] = {
-    "SPY": "US.VIX",   # CBOE Volatility Index — S&P 500 30-day IV
-    "QQQ": "US.VXN",   # CBOE Nasdaq-100 Volatility Index
-    "IWM": "US.RVX",   # CBOE Russell 2000 Volatility Index
-    "GLD": "US.GVZ",   # CBOE Gold ETF Volatility Index
-    "TLT": "US.MOVE",  # ICE BofA MOVE Index (bond-vol proxy; TYVIX was discontinued)
+    "SPY": "^VIX",   # CBOE Volatility Index — S&P 500 30-day IV
+    "QQQ": "^VXN",   # CBOE Nasdaq-100 Volatility Index
+    "GLD": "^GVZ",   # CBOE Gold ETF Volatility Index
+    "TLT": "^MOVE",  # ICE BofA MOVE Index (bond-vol proxy; TYVIX was discontinued)
 }
-assert all(code.startswith("US.") for code in IV_PROXY_SYMBOL_MAP.values()), (
-    "IV_PROXY_SYMBOL_MAP values must use the same 'US.'-prefixed Moomoo security "
-    "code format as the price download side of download_backtest_data"
+assert all(code.startswith("^") for code in IV_PROXY_SYMBOL_MAP.values()), (
+    "IV_PROXY_SYMBOL_MAP values must use Yahoo Finance's '^'-prefixed index "
+    "notation, since download_backtest_data fetches them via yfinance"
 )
 
-MOOMOO_MARKET_PREFIX = "US."  # every ETF_BASKET ticker here is a US-listed symbol
+MOOMOO_MARKET_PREFIX = "US."  # every ETF_BASKET ticker here is a US-listed symbol (price side only)
 
 
 def _to_moomoo_code(ticker: str, market_prefix: str = MOOMOO_MARKET_PREFIX) -> str:
@@ -324,8 +336,10 @@ def _to_moomoo_code(ticker: str, market_prefix: str = MOOMOO_MARKET_PREFIX) -> s
     Moomoo's quote API expects a market-qualified security code (e.g. "US.SPY"),
     not the bare ticker ("SPY") our config/cache/CSV filenames use everywhere
     else. Prefixes `ticker` unless it's already market-qualified (contains a
-    "."), so passing an already-prefixed code (as in IV_PROXY_SYMBOL_MAP) is a
-    harmless no-op rather than a double-prefix bug.
+    "."), so passing an already-prefixed code is a harmless no-op rather than a
+    double-prefix bug. Only used for the Moomoo price download — IV proxy
+    codes (IV_PROXY_SYMBOL_MAP) are Yahoo Finance tickers and never go through
+    this function.
     """
     return ticker if "." in ticker else f"{market_prefix}{ticker}"
 
@@ -339,10 +353,18 @@ def _kline_to_price_csv(kline_df: pd.DataFrame, out_path: Path) -> int:
     return len(df)
 
 
-def _kline_to_iv_csv(kline_df: pd.DataFrame, out_path: Path, scale: float = 0.01) -> int:
-    df = kline_df[["time_key", "close"]].rename(columns={"time_key": "date", "close": "iv"})
-    df["date"] = pd.to_datetime(df["date"]).dt.date
-    df["iv"] = df["iv"].astype(float) * scale
+def _yf_close_to_iv_csv(yf_df: pd.DataFrame, out_path: Path, scale: float = 0.01) -> int:
+    """
+    Converts a yfinance yf.download() result into the {date,iv} CSV format
+    load_iv_history expects. yfinance returns a MultiIndex-column DataFrame
+    (levels: Price, Ticker) for a single-ticker download in current versions,
+    but this handles a flat 'Close' column too, in case of a different
+    yfinance version — either way we take the sole Close column present.
+    """
+    close = yf_df["Close"]
+    if isinstance(close, pd.DataFrame):
+        close = close.iloc[:, 0]
+    df = pd.DataFrame({"date": pd.to_datetime(yf_df.index).date, "iv": close.astype(float).to_numpy() * scale})
     df = df.sort_values("date").drop_duplicates(subset="date")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out_path, index=False)
@@ -371,12 +393,15 @@ def download_backtest_data(
     via `_to_moomoo_code`. IV_PROXY_SYMBOL_MAP's values are already fully
     qualified (e.g. "US.VIX"), so that prefixing is a no-op there.
 
-    `client` is a gateway.moomoo_client.MoomooClient — quote-only calls, so any
-    mode works, but a trade context is never constructed. Rate limiting and
-    retry/backoff are inherited from MoomooClient's own wrapped methods; after
-    each ticker this logs the remaining historical K-line quota via
-    `get_history_kl_quota()`, since that quota is separate from (and coarser
-    than) the general per-30s API rate limit.
+    `client` is a gateway.moomoo_client.MoomooClient, used for the price side
+    only — quote-only calls, so any mode works, but a trade context is never
+    constructed. Rate limiting and retry/backoff there are inherited from
+    MoomooClient's own wrapped methods; after each ticker this logs the
+    remaining historical K-line quota via `get_history_kl_quota()`, since that
+    quota is separate from (and coarser than) the general per-30s API rate
+    limit. The IV proxy side bypasses Moomoo entirely and pulls from Yahoo
+    Finance via `yfinance` instead (imported lazily, so the rest of this
+    module has no hard dependency on it).
 
     Returns a per-ticker status dict: {"prices": {...}, "iv": {...}}, values in
     {"ok", "empty", "failed", "skipped"} — callers can use this to see exactly
@@ -422,20 +447,21 @@ def download_backtest_data(
             results["iv"][ticker] = "skipped"
             continue
 
-        proxy_moomoo_code = _to_moomoo_code(proxy_code)
         try:
-            iv_kline, _ = client.request_history_kline(proxy_moomoo_code, start=start_date, end=end_date, max_count=None)
-        except GatewayError as exc:
-            log(f"[download_backtest_data] FAILED IV proxy ({proxy_moomoo_code}) for {ticker}: {exc}")
+            import yfinance as yf
+
+            yf_df = yf.download(proxy_code, start=start_date, end=end_date, progress=False)
+        except Exception as exc:  # yfinance raises a variety of network/parsing errors, not GatewayError
+            log(f"[download_backtest_data] FAILED IV proxy ({proxy_code}) for {ticker} via yfinance: {exc}")
             results["iv"][ticker] = "failed"
             continue
 
-        if iv_kline.empty:
-            log(f"[download_backtest_data] no IV proxy data returned for {ticker} ({proxy_code})")
+        if yf_df.empty:
+            log(f"[download_backtest_data] no IV proxy data returned for {ticker} ({proxy_code}) via yfinance")
             results["iv"][ticker] = "empty"
         else:
-            n = _kline_to_iv_csv(iv_kline, cache_dir / "iv" / f"{ticker}.csv")
+            n = _yf_close_to_iv_csv(yf_df, cache_dir / "iv" / f"{ticker}.csv")
             results["iv"][ticker] = "ok"
-            log(f"[download_backtest_data] wrote {n} IV proxy rows for {ticker} (source={proxy_code})")
+            log(f"[download_backtest_data] wrote {n} IV proxy rows for {ticker} (source={proxy_code}, via yfinance)")
 
     return results
