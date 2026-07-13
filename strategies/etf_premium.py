@@ -13,17 +13,29 @@ This strategy is shared, unmodified, between backtest and paper mode: it is hand
 an `engine` (BacktestEngine or the paper execution engine) and a `data_source`
 (HistoricalDataSource or LiveDataSource) that expose the same method shapes, and
 never branches on which one it was given.
+
+Dynamic VRP-driven position sizing (config.ETF_DYNAMIC_SIZING_ENABLED, default
+False) is layered on top of the same entry logic: when enabled, a qualifying
+signal computes a size multiplier from VRP_Spread = current IV - rolling realized
+vol (risk/vrp_sizing.py), splits the resulting quantity into staggered tranches
+entered over consecutive trading days (re-validating each day that the screen
+still passes and VRP_Spread is still positive before adding the next tranche),
+and — once the multiplier is aggressive enough — converts the naked strangle into
+a defined-risk iron condor by buying deep out-of-the-money protective wings. With
+the flag off, every position is a single flat 1-contract naked strangle entered in
+one shot, exactly as before — that's the "baseline" a scaled backtest compares against.
 """
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 import config
 from backtest.data_loader import IV_PROXY_SYMBOL_MAP
 from gateway.chain_parser import select_by_delta
 from strategies import vrp_screen
+from risk import vrp_sizing
 from risk.bankroll import Leg, TradeProposal
 
 logger = logging.getLogger(__name__)
@@ -64,12 +76,41 @@ def next_weekly_expiration(as_of_date, target_dte: int | None = None, tolerance_
 
 
 @dataclass
+class TranchePlan:
+    """
+    In-progress staggered entry for one ticker: `tranche_qtys` (length
+    config.ETF_TRANCHE_COUNT, summing to `total_qty`) is computed once, up
+    front, from the VRP sizing multiplier that triggered this plan; each
+    on_bar call attempts to enter the next tranche, re-validating conditions
+    first. `expiration` is pinned at plan creation so every tranche targets
+    the same weekly expiration regardless of which day within the week it's
+    actually filled on.
+    """
+
+    total_qty: int
+    tranche_qtys: list[int]
+    expiration: date
+    multiplier: float = 1.0
+    is_iron_condor: bool = False
+    tranches_done: int = 0
+
+    @property
+    def is_complete(self) -> bool:
+        return self.tranches_done >= len(self.tranche_qtys)
+
+
+@dataclass
 class EtfPremiumState:
-    open_trade_id: str | None = None
+    open_trade_ids: list[str] = field(default_factory=list)
+    proposals: list[TradeProposal] = field(default_factory=list)
     entry_date: date | None = None
     expiration: date | None = None
-    proposal: TradeProposal | None = None
     rotation_count: int = 0
+    tranche_plan: TranchePlan | None = None  # only ever set when ETF_DYNAMIC_SIZING_ENABLED
+
+    @property
+    def has_open_position(self) -> bool:
+        return bool(self.open_trade_ids) or self.tranche_plan is not None
 
 
 class EtfPremiumStrategy:
@@ -98,9 +139,16 @@ class EtfPremiumStrategy:
 
     # -- entry construction -----------------------------------------------------
 
-    def build_entry_proposal(self, ticker: str, as_of_date) -> tuple[TradeProposal, dict] | None:
+    def build_entry_proposal(
+        self,
+        ticker: str,
+        as_of_date,
+        qty: int = 1,
+        iron_condor: bool = False,
+        expiration=None,
+    ) -> tuple[TradeProposal, dict] | None:
         as_of_date = _to_date(as_of_date)
-        expiration = next_weekly_expiration(as_of_date)
+        expiration = next_weekly_expiration(as_of_date) if expiration is None else _to_date(expiration)
         spot = self.data_source.get_spot(ticker, as_of_date)
         chain = self.data_source.get_chain(ticker, expiration, as_of_date)
         if chain.empty:
@@ -127,24 +175,42 @@ class EtfPremiumStrategy:
                     return None
 
         legs = [
-            Leg(call_put="CALL", side="SHORT", strike=float(call_row["strike"]), qty=1),
-            Leg(call_put="PUT", side="SHORT", strike=float(put_row["strike"]), qty=1),
+            Leg(call_put="CALL", side="SHORT", strike=float(call_row["strike"]), qty=qty),
+            Leg(call_put="PUT", side="SHORT", strike=float(put_row["strike"]), qty=qty),
         ]
+        structure = "short_strangle"
+        wing_call_row = wing_put_row = None
+
+        if iron_condor:
+            wings = vrp_sizing.build_iron_condor_wings(chain)
+            if wings is None:
+                # The sizing rule called for tail-risk protection but no strike
+                # near the target wing delta exists on this chain — don't
+                # silently fall back to an unprotected naked position at an
+                # oversized quantity; skip the entry entirely.
+                logger.debug(
+                    "Skipping oversized entry for %s: no %.2f-delta wing strikes found for iron condor protection",
+                    ticker, config.VRP_SIZING_WING_DELTA,
+                )
+                return None
+            wing_call_row, wing_put_row = wings
+            legs.append(Leg(call_put="CALL", side="LONG", strike=float(wing_call_row["strike"]), qty=qty))
+            legs.append(Leg(call_put="PUT", side="LONG", strike=float(wing_put_row["strike"]), qty=qty))
+            structure = "iron_condor"
 
         dte = max((expiration - as_of_date).days, 1)
         realized_vol_series = vrp_screen.realized_vol(
             self.data_source.get_price_series(ticker), window=config.REALIZED_VOL_WINDOW_DAYS
         )
-        as_of_ts = None
         trimmed = realized_vol_series[realized_vol_series.index <= _pd_timestamp(as_of_date)]
         ann_vol = float(trimmed.dropna().iloc[-1]) if not trimmed.dropna().empty else 0.0
         stdev_move = spot * ann_vol * (dte / 252.0) ** 0.5
 
         proposal = TradeProposal(
-            trade_id=f"etf_premium-{ticker}-{expiration.isoformat()}",
+            trade_id=f"etf_premium-{ticker}-{expiration.isoformat()}-{as_of_date.isoformat()}",
             strategy="etf_premium",
             underlying=ticker,
-            structure="short_strangle",
+            structure=structure,
             underlying_price=spot,
             legs=legs,
             credit_received=0.0,  # filled in by enter_position() once fills are simulated/executed
@@ -155,20 +221,49 @@ class EtfPremiumStrategy:
             "expiration": expiration,
             "call_row": call_row,
             "put_row": put_row,
+            "wing_call_row": wing_call_row,
+            "wing_put_row": wing_put_row,
             "entry_delta": config.ETF_TARGET_DELTA,
         }
         return proposal, meta
 
-    def enter_position(self, engine, ticker: str, as_of_date) -> str | None:
+    def enter_position(
+        self,
+        engine,
+        ticker: str,
+        as_of_date,
+        qty: int = 1,
+        iron_condor: bool = False,
+        size_multiplier: float = 1.0,
+        expiration=None,
+    ) -> str | None:
         as_of_date = _to_date(as_of_date)
-        built = self.build_entry_proposal(ticker, as_of_date)
+        built = self.build_entry_proposal(ticker, as_of_date, qty=qty, iron_condor=iron_condor, expiration=expiration)
         if built is None:
             return None
         proposal, meta = built
 
         call_credit = engine.fill_leg(float(meta["call_row"]["mid"]), "SELL")
         put_credit = engine.fill_leg(float(meta["put_row"]["mid"]), "SELL")
-        proposal.credit_received = (call_credit + put_credit) * self.contract_multiplier
+
+        if iron_condor:
+            wing_call_debit = engine.fill_leg(float(meta["wing_call_row"]["mid"]), "BUY")
+            wing_put_debit = engine.fill_leg(float(meta["wing_put_row"]["mid"]), "BUY")
+            net_credit = (call_credit + put_credit - wing_call_debit - wing_put_debit) * self.contract_multiplier * qty
+            proposal.credit_received = net_credit
+            proposal.max_theoretical_loss = vrp_sizing.compute_iron_condor_max_loss(
+                short_call_strike=float(meta["call_row"]["strike"]),
+                long_call_strike=float(meta["wing_call_row"]["strike"]),
+                short_put_strike=float(meta["put_row"]["strike"]),
+                long_put_strike=float(meta["wing_put_row"]["strike"]),
+                net_credit=net_credit,
+                contract_multiplier=self.contract_multiplier,
+                qty=qty,
+            )
+        else:
+            proposal.credit_received = (call_credit + put_credit) * self.contract_multiplier * qty
+
+        proposal.size_multiplier = size_multiplier
 
         entry_iv = float((meta["call_row"]["iv"] + meta["put_row"]["iv"]) / 2)
         trade_id = engine.enter_trade(
@@ -183,11 +278,88 @@ class EtfPremiumStrategy:
             return None
 
         state = self.state.setdefault(ticker, EtfPremiumState())
-        state.open_trade_id = trade_id
-        state.entry_date = as_of_date
+        state.open_trade_ids.append(trade_id)
+        state.proposals.append(proposal)
+        if state.entry_date is None:
+            state.entry_date = as_of_date
         state.expiration = meta["expiration"]
-        state.proposal = proposal
         return trade_id
+
+    # -- dynamic VRP sizing / tranching (config.ETF_DYNAMIC_SIZING_ENABLED) -----
+
+    def _current_iv(self, ticker: str, as_of_date) -> float | None:
+        iv_series = self.data_source.get_iv_series(ticker)
+        trimmed = iv_series[iv_series.index <= _pd_timestamp(as_of_date)]
+        if trimmed.empty:
+            return None
+        return float(trimmed.iloc[-1])
+
+    def _rolling_rv(self, ticker: str, as_of_date) -> float | None:
+        price_series = self.data_source.get_price_series(ticker)
+        rv_series = vrp_screen.realized_vol(price_series, window=config.VRP_SIZING_RV_WINDOW_DAYS)
+        trimmed = rv_series[rv_series.index <= _pd_timestamp(as_of_date)].dropna()
+        if trimmed.empty:
+            return None
+        return float(trimmed.iloc[-1])
+
+    def _plan_dynamic_entry(self, ticker: str, as_of_date) -> TranchePlan | None:
+        """Computes VRP_Spread and builds a TranchePlan, or None if the trade should be skipped this cycle."""
+        current_iv = self._current_iv(ticker, as_of_date)
+        rolling_rv = self._rolling_rv(ticker, as_of_date)
+        if current_iv is None or rolling_rv is None:
+            return None
+        vrp_spread = vrp_sizing.compute_vrp_spread(current_iv, rolling_rv)
+        multiplier = vrp_sizing.compute_size_multiplier(vrp_spread)
+        if multiplier is None:
+            return None
+
+        total_qty = vrp_sizing.multiplier_to_qty(multiplier)
+        return TranchePlan(
+            total_qty=total_qty,
+            tranche_qtys=vrp_sizing.tranche_quantities(total_qty),
+            expiration=next_weekly_expiration(_to_date(as_of_date)),
+            multiplier=multiplier,
+            is_iron_condor=vrp_sizing.requires_iron_condor(multiplier),
+        )
+
+    def _enter_next_tranche(self, engine, ticker: str, as_of_date, plan: TranchePlan) -> None:
+        idx = plan.tranches_done
+        qty = plan.tranche_qtys[idx]
+        plan.tranches_done += 1
+        if qty > 0:
+            self.enter_position(
+                engine, ticker, as_of_date, qty=qty, iron_condor=plan.is_iron_condor,
+                size_multiplier=plan.multiplier, expiration=plan.expiration,
+            )
+        if plan.is_complete:
+            self.state[ticker].tranche_plan = None
+
+    def _start_dynamic_entry(self, engine, ticker: str, as_of_date) -> None:
+        plan = self._plan_dynamic_entry(ticker, as_of_date)
+        if plan is None:
+            return
+        state = self.state.setdefault(ticker, EtfPremiumState())
+        state.tranche_plan = plan
+        self._enter_next_tranche(engine, ticker, as_of_date, plan)
+
+    def _continue_tranche_plan(self, engine, ticker: str, as_of_date, passed: set) -> None:
+        state = self.state[ticker]
+        plan = state.tranche_plan
+        if ticker not in passed:
+            logger.debug("Abandoning remaining tranches for %s: no longer passes the universe screen", ticker)
+            state.tranche_plan = None
+            return
+        current_iv = self._current_iv(ticker, as_of_date)
+        rolling_rv = self._rolling_rv(ticker, as_of_date)
+        if (
+            current_iv is None
+            or rolling_rv is None
+            or vrp_sizing.compute_vrp_spread(current_iv, rolling_rv) <= 0
+        ):
+            logger.debug("Abandoning remaining tranches for %s: VRP_Spread is no longer positive", ticker)
+            state.tranche_plan = None
+            return
+        self._enter_next_tranche(engine, ticker, as_of_date, plan)
 
     # -- daily loop hook ----------------------------------------------------------
 
@@ -196,16 +368,29 @@ class EtfPremiumStrategy:
         screen = self.screen_universe(as_of_date)
         passed = set(screen.loc[screen["passed"], "ticker"]) if not screen.empty else set()
 
+        if config.ETF_DYNAMIC_SIZING_ENABLED:
+            # Advance any in-progress tranche plans first, so a ticker with a
+            # plan that just completed is correctly seen as "no longer open
+            # for new entries this bar" below, not double-entered.
+            for ticker in config.ETF_BASKET:
+                state = self.state.setdefault(ticker, EtfPremiumState())
+                if state.tranche_plan is not None and not state.tranche_plan.is_complete:
+                    self._continue_tranche_plan(engine, ticker, as_of_date, passed)
+
         for ticker in config.ETF_BASKET:
             state = self.state.setdefault(ticker, EtfPremiumState())
-            if state.open_trade_id is not None:
+            if state.has_open_position:
                 continue  # position management/rolling is risk/friday_roll.py's job
             if ticker not in passed:
                 continue
             if state.rotation_count >= config.ETF_ROTATION_WEEKS:
                 # re-qualified via this bar's fresh screen (ticker is in `passed`)
                 state.rotation_count = 0
-            self.enter_position(engine, ticker, as_of_date)
+
+            if config.ETF_DYNAMIC_SIZING_ENABLED:
+                self._start_dynamic_entry(engine, ticker, as_of_date)
+            else:
+                self.enter_position(engine, ticker, as_of_date)
 
 
 def _pd_timestamp(d: date):

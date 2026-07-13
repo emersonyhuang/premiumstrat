@@ -205,8 +205,8 @@ def test_enter_position_books_trade_and_updates_state(logger):
     trade_id = strategy.enter_position(engine, "SPY", as_of)
 
     assert trade_id is not None
-    assert strategy.state["SPY"].open_trade_id == trade_id
-    assert strategy.state["SPY"].proposal is not None
+    assert strategy.state["SPY"].open_trade_ids == [trade_id]
+    assert strategy.state["SPY"].proposals
     trades = logger.get_trades(mode="backtest")
     assert len(trades) == 1
     assert trades.iloc[0]["credit_received"] > 0
@@ -223,7 +223,7 @@ def test_on_bar_skips_ticker_with_open_position(monkeypatch, logger):
     strategy = EtfPremiumStrategy(ds)
 
     as_of = prices["SPY"].index[250]
-    strategy.state["SPY"].open_trade_id = "already-open"
+    strategy.state["SPY"].open_trade_ids = ["already-open"]
 
     strategy.on_bar(engine, as_of)
 
@@ -248,4 +248,4 @@ def test_on_bar_resets_rotation_count_when_requalified(monkeypatch, logger):
     strategy.on_bar(engine, as_of)
 
     assert strategy.state["SPY"].rotation_count == 0
-    assert strategy.state["SPY"].open_trade_id is not None
+    assert strategy.state["SPY"].open_trade_ids

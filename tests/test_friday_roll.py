@@ -106,9 +106,10 @@ def test_close_expiring_position_worthless_keeps_full_credit(monkeypatch, logger
     as_of = prices["SPY"].index[40]
     strategy.enter_position(engine, "SPY", as_of)
     state = strategy.state["SPY"]
-    credit = state.proposal.credit_received
+    trade_id, proposal = state.open_trade_ids[0], state.proposals[0]
+    credit = proposal.credit_received
 
-    realized_pnl = friday_roll.close_expiring_position(engine, state, "expire", spot=500.0, as_of_date=as_of)
+    realized_pnl = friday_roll.close_expiring_position(engine, trade_id, proposal, "expire", spot=500.0, as_of_date=as_of)
 
     assert realized_pnl == pytest.approx(credit)  # both legs expire worthless -> keep the full credit
     trades = logger.get_trades(mode="backtest")
@@ -126,10 +127,11 @@ def test_close_expiring_position_close_call_pays_intrinsic_value(monkeypatch, lo
     as_of = prices["SPY"].index[40]
     strategy.enter_position(engine, "SPY", as_of)
     state = strategy.state["SPY"]
-    credit = state.proposal.credit_received
+    trade_id, proposal = state.open_trade_ids[0], state.proposals[0]
+    credit = proposal.credit_received
 
     # spot breaches the 520 short call by $10
-    realized_pnl = friday_roll.close_expiring_position(engine, state, "close_call", spot=530.0, as_of_date=as_of)
+    realized_pnl = friday_roll.close_expiring_position(engine, trade_id, proposal, "close_call", spot=530.0, as_of_date=as_of)
 
     # buying back the call costs ~ intrinsic ($10) * 100 plus slippage; the put still expires worthless
     assert realized_pnl < credit
@@ -169,7 +171,7 @@ def test_run_friday_roll_closes_and_reenters_when_still_qualified(monkeypatch, l
     trades = logger.get_trades(mode="backtest")
     assert len(trades) == 2  # original position closed, new one opened
     assert trades.iloc[0]["exit_reason"] == "expired"
-    assert strategy.state["SPY"].open_trade_id is not None  # reentered
+    assert strategy.state["SPY"].open_trade_ids  # reentered
 
     decisions = logger.get_decisions()
     assert "margin_sequencing" in set(decisions["decision_type"])
@@ -195,7 +197,7 @@ def test_run_friday_roll_rotates_out_when_disqualified_at_rotation_limit(monkeyp
     results = friday_roll.run_friday_roll(engine, strategy, expiration_date, mode="backtest")
 
     assert results[0]["reentered_trade_id"] is None
-    assert strategy.state["SPY"].open_trade_id is None  # rotated out, not reentered
+    assert strategy.state["SPY"].open_trade_ids == []  # rotated out, not reentered
 
 
 # -- EtfPremiumWithRoll (multi-day backtest composition) -------------------------

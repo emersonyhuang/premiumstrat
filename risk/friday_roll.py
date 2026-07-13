@@ -50,24 +50,29 @@ def evaluate_expiring_strangle(
     return "expire"
 
 
-def close_expiring_position(engine, state: EtfPremiumState, decision: str, spot: float, as_of_date) -> float:
+def close_expiring_position(engine, trade_id: str, proposal, decision: str, spot: float, as_of_date) -> float:
     """
-    Books the exit for an expiring strangle per `decision` (as returned by
-    evaluate_expiring_strangle). "expire" settles both legs at intrinsic value
-    (worthless, by construction of this branch) unless CLOSE_FOR_DUST requests a
-    for-value close instead. Returns realized PnL.
+    Books the exit for one expiring position (a trade_id + its TradeProposal —
+    one tranche, if dynamic sizing produced several) per `decision` (as
+    returned by evaluate_expiring_strangle against that position's own SHORT
+    strikes). "expire" settles the short legs at intrinsic value (worthless,
+    by construction of this branch) unless CLOSE_FOR_DUST requests a
+    for-value close instead. LONG legs (an iron condor's protective wings, if
+    any) carry no assignment risk and always just settle at intrinsic value.
+    Returns realized PnL.
     """
     as_of_date = _to_date(as_of_date)
-    proposal = state.proposal
-    call_leg = next(leg for leg in proposal.legs if leg.call_put == "CALL")
-    put_leg = next(leg for leg in proposal.legs if leg.call_put == "PUT")
+    short_legs = [leg for leg in proposal.legs if leg.side == "SHORT"]
+    long_legs = [leg for leg in proposal.legs if leg.side == "LONG"]
 
     settlement_pnl = 0.0
-    for leg, should_close in (
-        (call_leg, decision in ("close_call", "close_both")),
-        (put_leg, decision in ("close_put", "close_both")),
-    ):
-        if should_close or (decision == "expire" and config.CLOSE_FOR_DUST):
+    for leg in short_legs:
+        should_close = (
+            (leg.call_put == "CALL" and decision in ("close_call", "close_both"))
+            or (leg.call_put == "PUT" and decision in ("close_put", "close_both"))
+            or (decision == "expire" and config.CLOSE_FOR_DUST)
+        )
+        if should_close:
             # close for value: buy back at (simulated) mid, no assumption of a free exit
             intrinsic = max(spot - leg.strike, 0.0) if leg.call_put == "CALL" else max(leg.strike - spot, 0.0)
             close_price = engine.fill_leg(intrinsic, "BUY")
@@ -83,10 +88,20 @@ def close_expiring_position(engine, state: EtfPremiumState, decision: str, spot:
                 qty=leg.qty,
             )
 
+    for leg in long_legs:
+        settlement_pnl += fills.simulate_expiration_settlement(
+            strike=leg.strike,
+            call_put=leg.call_put,
+            side=leg.side,
+            underlying_price_at_expiration=spot,
+            contract_multiplier=proposal.contract_multiplier,
+            qty=leg.qty,
+        )
+
     realized_pnl = proposal.credit_received + settlement_pnl
     exit_reason = "expired" if decision == "expire" and not config.CLOSE_FOR_DUST else "rolled"
     engine.exit_trade(
-        trade_id=state.open_trade_id,
+        trade_id=trade_id,
         exit_ts=as_of_date.isoformat(),
         exit_price=-settlement_pnl,
         exit_reason=exit_reason,
@@ -125,25 +140,32 @@ def log_margin_sequencing(logger: TradeLogger, engine, ticker: str, new_position
 
 def run_friday_roll(engine, strategy: EtfPremiumStrategy, as_of_date, mode: str | None = None) -> list[dict]:
     """
-    For every ticker with an ETF-premium strangle expiring on `as_of_date`:
-    evaluate assignment risk, close/expire it, then immediately attempt to open
-    the next weekly strangle via strategy.enter_position() — closing first always
-    frees any margin the new position needs before it's requested.
+    For every ticker with ETF-premium position(s) expiring on `as_of_date`:
+    evaluate assignment risk and close/expire every open tranche for that
+    ticker, then immediately attempt to open the next weekly position via
+    strategy.enter_position() (or a fresh dynamic-sizing tranche plan, if
+    config.ETF_DYNAMIC_SIZING_ENABLED) — closing first always frees any margin
+    the new position needs before it's requested.
     """
     mode = mode or config.MODE
     as_of_date = _to_date(as_of_date)
     results = []
 
     for ticker, state in list(strategy.state.items()):
-        if state.open_trade_id is None or state.expiration != as_of_date:
+        if not state.open_trade_ids or state.expiration != as_of_date:
             continue
 
         spot = strategy.data_source.get_spot(ticker, as_of_date)
-        call_leg = next(leg for leg in state.proposal.legs if leg.call_put == "CALL")
-        put_leg = next(leg for leg in state.proposal.legs if leg.call_put == "PUT")
-        decision = evaluate_expiring_strangle(spot, call_leg.strike, put_leg.strike)
 
-        realized_pnl = close_expiring_position(engine, state, decision, spot, as_of_date)
+        total_realized_pnl = 0.0
+        first_decision = None
+        for trade_id, proposal in zip(state.open_trade_ids, state.proposals):
+            short_call = next(leg for leg in proposal.legs if leg.call_put == "CALL" and leg.side == "SHORT")
+            short_put = next(leg for leg in proposal.legs if leg.call_put == "PUT" and leg.side == "SHORT")
+            decision = evaluate_expiring_strangle(spot, short_call.strike, short_put.strike)
+            if first_decision is None:
+                first_decision = decision
+            total_realized_pnl += close_expiring_position(engine, trade_id, proposal, decision, spot, as_of_date)
 
         rotation_count = state.rotation_count + 1
         requires_requalification = rotation_count >= config.ETF_ROTATION_WEEKS
@@ -165,18 +187,23 @@ def run_friday_roll(engine, strategy: EtfPremiumStrategy, as_of_date, mode: str 
         # to "make up for" a losing week.
         new_trade_id = None
         if qualifies:
-            built = strategy.build_entry_proposal(ticker, as_of_date)
-            if built is not None:
-                proposal, _meta = built
-                new_risk = position_risk(proposal)
-                log_margin_sequencing(engine.logger, engine, ticker, new_risk, as_of_date, mode)
-                new_trade_id = strategy.enter_position(engine, ticker, as_of_date)
+            if config.ETF_DYNAMIC_SIZING_ENABLED:
+                strategy._start_dynamic_entry(engine, ticker, as_of_date)
+                reopened_ids = strategy.state[ticker].open_trade_ids
+                new_trade_id = reopened_ids[-1] if reopened_ids else None
+            else:
+                built = strategy.build_entry_proposal(ticker, as_of_date)
+                if built is not None:
+                    proposal, _meta = built
+                    new_risk = position_risk(proposal)
+                    log_margin_sequencing(engine.logger, engine, ticker, new_risk, as_of_date, mode)
+                    new_trade_id = strategy.enter_position(engine, ticker, as_of_date)
 
         results.append(
             {
                 "ticker": ticker,
-                "decision": decision,
-                "realized_pnl": realized_pnl,
+                "decision": first_decision,
+                "realized_pnl": total_realized_pnl,
                 "reentered_trade_id": new_trade_id,
             }
         )
