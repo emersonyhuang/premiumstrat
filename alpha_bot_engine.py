@@ -14,6 +14,7 @@ TrdEnv.SIMULATE paper-trading environment via a locally running OpenD gateway.
 from __future__ import annotations
 
 import argparse
+import logging
 import sys
 
 import pandas as pd
@@ -310,6 +311,14 @@ def cmd_report(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="alpha_bot_engine")
+    parser.add_argument(
+        "--log-level",
+        default="INFO",
+        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        help="Root logging level for this run (default: INFO) -- e.g. strategies/etf_premium.py's "
+             "'DEBUG SIZING' bar-by-bar VRP signal log is at INFO, so it's visible by default; "
+             "pass WARNING to quiet it.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_download = sub.add_parser(
@@ -378,6 +387,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    logging.basicConfig(level=getattr(logging, args.log_level), format="%(message)s")
     return args.func(args)
 
 
