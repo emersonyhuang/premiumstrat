@@ -365,9 +365,12 @@ class EtfPremiumStrategy:
         # project doesn't, anywhere). Run with, e.g.:
         #   import logging; logging.basicConfig(level=logging.INFO)
         # before invoking the backtest to see this on the console.
+        # multiplier is None whenever vrp_spread <= 0 (the trade is skipped
+        # entirely, not sized at 1x) -- %.2f can't format None, so that case
+        # logs 0.0 rather than raising.
         logger.info(
-            "DEBUG SIZING | Ticker: %s | IV: %s | RV: %s | Spread: %s",
-            ticker, current_iv, rolling_rv, vrp_spread,
+            "DEBUG SIZING | Ticker: %s | IV: %.4f | RV: %.4f | Spread: %.4f | Multiplier: %.2f",
+            ticker, current_iv, rolling_rv, vrp_spread, multiplier if multiplier is not None else 0.0,
         )
         return current_iv, rolling_rv, vrp_spread, multiplier
 

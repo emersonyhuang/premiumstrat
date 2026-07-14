@@ -424,8 +424,32 @@ def test_measure_vrp_logs_debug_sizing_line_at_info_level(caplog):
     logged = [r for r in caplog.records if "DEBUG SIZING" in r.message]
     assert len(logged) == 1
     assert logged[0].levelname == "INFO"
-    expected = f"DEBUG SIZING | Ticker: SPY | IV: {current_iv} | RV: {rolling_rv} | Spread: {vrp_spread}"
+    expected = (
+        f"DEBUG SIZING | Ticker: SPY | IV: {current_iv:.4f} | RV: {rolling_rv:.4f} "
+        f"| Spread: {vrp_spread:.4f} | Multiplier: {multiplier:.2f}"
+    )
     assert logged[0].message == expected
+
+
+def test_measure_vrp_logs_multiplier_as_zero_when_spread_is_not_positive(caplog):
+    # multiplier is None (trade skipped) whenever VRP_Spread <= 0 -- the log
+    # line must still render (as 0.00), not raise trying to %.2f-format None
+    prices = _price_series(300, daily_sigma=0.05, seed=6)  # loud realized vol
+    ivs = _flat_iv(300, level=0.05)  # low IV relative to realized vol -> spread <= 0
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    with caplog.at_level("INFO", logger="strategies.etf_premium"):
+        result = strategy._measure_vrp("SPY", as_of)
+
+    assert result is not None
+    _, _, vrp_spread, multiplier = result
+    assert vrp_spread <= 0
+    assert multiplier is None
+    logged = [r for r in caplog.records if "DEBUG SIZING" in r.message]
+    assert len(logged) == 1
+    assert "Multiplier: 0.00" in logged[0].message
 
 
 def test_measure_vrp_does_not_print_and_is_silent_without_logging_configured(capsys):
