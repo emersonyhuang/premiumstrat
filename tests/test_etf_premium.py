@@ -429,6 +429,21 @@ def test_measure_vrp_logs_iv_rv_spread_and_multiplier(caplog):
     assert f"size_multiplier={multiplier}" in logged[0]
 
 
+def test_measure_vrp_prints_debug_sizing_line_unconditionally(capsys):
+    prices = _price_series(300, daily_sigma=0.002, seed=11)
+    ivs = _iv_series_high_history_recent_step_down(300)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    result = strategy._measure_vrp("SPY", as_of)  # no caplog/log-level setup -- must print regardless
+
+    current_iv, rolling_rv, vrp_spread, multiplier = result
+    out = capsys.readouterr().out
+    expected = f"DEBUG SIZING | Ticker: SPY | IV: {current_iv:.4f} | RV: {rolling_rv:.4f} | Spread: {vrp_spread:.4f} | Multiplier: {multiplier}"
+    assert expected in out
+
+
 def test_measure_vrp_returns_none_and_skips_logging_the_spread_line_without_data():
     ds = FakeDataSource({"SPY": _price_series(300)}, {"SPY": _flat_iv(300)}, _standard_chain())
     strategy = EtfPremiumStrategy(ds)

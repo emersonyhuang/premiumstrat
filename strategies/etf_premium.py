@@ -345,6 +345,15 @@ class EtfPremiumStrategy:
             return None
         vrp_spread = vrp_sizing.compute_vrp_spread(current_iv, rolling_rv)
         multiplier = vrp_sizing.compute_size_multiplier(vrp_spread)
+
+        # Unconditional (not gated behind DEBUG logging) so it's guaranteed
+        # visible in the terminal for a short diagnostic test run. Variable
+        # names here are this file's usual snake_case (current_iv, rolling_rv,
+        # vrp_spread, multiplier) rather than the PascalCase used in the VRP
+        # spec's math notation — same values, same printed labels, just
+        # consistent with this module's existing style.
+        print(f"DEBUG SIZING | Ticker: {ticker} | IV: {current_iv:.4f} | RV: {rolling_rv:.4f} | Spread: {vrp_spread:.4f} | Multiplier: {multiplier}")
+
         logger.debug(
             "%s %s: current_iv=%.4f rolling_rv=%.4f VRP_Spread=%.4f size_multiplier=%s",
             ticker, as_of_date, current_iv, rolling_rv, vrp_spread, multiplier,
