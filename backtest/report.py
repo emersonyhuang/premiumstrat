@@ -104,6 +104,32 @@ def compute_avg_vrp_captured(trades_df: pd.DataFrame, price_data: dict[str, pd.S
     return float(np.mean(captured))
 
 
+def compute_pnl_by_size_multiplier(trades_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Groups closed trades by size_multiplier (rounded to 1 decimal, so tiny
+    floating-point drift doesn't fragment an otherwise-identical bucket) and
+    reports count/win_rate/mean/total PnL per bucket. A backtest with dynamic
+    VRP sizing disabled (config.ETF_DYNAMIC_SIZING_ENABLED=False) has a single
+    1.0x bucket — that's the "baseline" row to compare a scaled run against.
+    """
+    closed = _closed_trades(trades_df)
+    columns = ["size_multiplier", "count", "win_rate", "mean_pnl", "total_pnl"]
+    if closed.empty:
+        return pd.DataFrame(columns=columns)
+
+    closed = closed.copy()
+    closed["size_multiplier"] = closed["size_multiplier"].fillna(1.0).round(1)
+    grouped = (
+        closed.groupby("size_multiplier")["realized_pnl"]
+        .agg(count="count", win_rate=lambda s: float((s > 0).mean()), mean_pnl="mean", total_pnl="sum")
+        .reset_index()
+        .sort_values("size_multiplier")
+        .reset_index(drop=True)
+    )
+    grouped["count"] = grouped["count"].astype(int)
+    return grouped[columns]
+
+
 def compute_chain_quality_fraction(chain_source_counts: dict | None) -> float:
     """Fraction of chain rows served that were MODELED rather than real HISTORICAL data."""
     if not chain_source_counts:
@@ -143,6 +169,7 @@ def generate_report(
         "max_drawdown": compute_max_drawdown(equity_curve),
         "win_rate": compute_win_rate(trades_df),
         "pnl_distribution": compute_pnl_distribution(trades_df),
+        "pnl_by_size_multiplier": compute_pnl_by_size_multiplier(trades_df),
         "avg_vrp_captured": compute_avg_vrp_captured(trades_df, price_data),
         "modeled_chain_fraction": compute_chain_quality_fraction(chain_source_counts),
         "disclaimer": DISCLAIMER,

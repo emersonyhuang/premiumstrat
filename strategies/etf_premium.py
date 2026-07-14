@@ -28,6 +28,7 @@ one shot, exactly as before — that's the "baseline" a scaled backtest compares
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -93,6 +94,7 @@ class TranchePlan:
     multiplier: float = 1.0
     is_iron_condor: bool = False
     tranches_done: int = 0
+    last_tranche_date: date | None = None  # guards against entering more than one tranche per calendar day
 
     @property
     def is_complete(self) -> bool:
@@ -206,8 +208,14 @@ class EtfPremiumStrategy:
         ann_vol = float(trimmed.dropna().iloc[-1]) if not trimmed.dropna().empty else 0.0
         stdev_move = spot * ann_vol * (dte / 252.0) ** 0.5
 
+        # A short random suffix guards against a trade_id collision (the
+        # SQLite trades table's primary key) if more than one entry for the
+        # same ticker/expiration ever lands on the same as_of_date — normal
+        # flat-sizing entries are naturally one-per-day, but dynamic-sizing
+        # tranches are an extra source of same-day entries this needs to be
+        # robust to regardless of the on_bar-level same-day guard already in place.
         proposal = TradeProposal(
-            trade_id=f"etf_premium-{ticker}-{expiration.isoformat()}-{as_of_date.isoformat()}",
+            trade_id=f"etf_premium-{ticker}-{expiration.isoformat()}-{as_of_date.isoformat()}-{uuid.uuid4().hex[:8]}",
             strategy="etf_premium",
             underlying=ticker,
             structure=structure,
@@ -326,6 +334,7 @@ class EtfPremiumStrategy:
         idx = plan.tranches_done
         qty = plan.tranche_qtys[idx]
         plan.tranches_done += 1
+        plan.last_tranche_date = _to_date(as_of_date)
         if qty > 0:
             self.enter_position(
                 engine, ticker, as_of_date, qty=qty, iron_condor=plan.is_iron_condor,
@@ -371,10 +380,15 @@ class EtfPremiumStrategy:
         if config.ETF_DYNAMIC_SIZING_ENABLED:
             # Advance any in-progress tranche plans first, so a ticker with a
             # plan that just completed is correctly seen as "no longer open
-            # for new entries this bar" below, not double-entered.
+            # for new entries this bar" below, not double-entered. A plan
+            # whose most recent tranche was already entered *today* (e.g. by
+            # run_friday_roll's reentry earlier in the same bar, via
+            # EtfPremiumWithRoll) is skipped here — tranches are meant to be
+            # staggered across separate days, never two in the same bar.
             for ticker in config.ETF_BASKET:
                 state = self.state.setdefault(ticker, EtfPremiumState())
-                if state.tranche_plan is not None and not state.tranche_plan.is_complete:
+                plan = state.tranche_plan
+                if plan is not None and not plan.is_complete and plan.last_tranche_date != as_of_date:
                     self._continue_tranche_plan(engine, ticker, as_of_date, passed)
 
         for ticker in config.ETF_BASKET:

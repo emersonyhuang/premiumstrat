@@ -62,6 +62,13 @@ def _print_report(report: dict) -> None:
             print(f"{key}:")
             for sub_key, sub_value in value.items():
                 print(f"  {sub_key}: {sub_value}")
+        elif isinstance(value, pd.DataFrame):
+            print(f"{key}:")
+            if value.empty:
+                print("  (no rows)")
+            else:
+                for line in value.to_string(index=False).splitlines():
+                    print(f"  {line}")
         elif isinstance(value, pd.Series):
             print(f"{key}: ({len(value)} points)")
         else:

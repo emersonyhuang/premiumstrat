@@ -284,6 +284,40 @@ def test_cmd_backtest_report_prints_disclaimer(tmp_path, monkeypatch, capsys):
     assert "hypothetical" in out
 
 
+def test_cmd_backtest_report_prints_empty_pnl_by_size_multiplier_without_crashing(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    result = alpha_bot_engine.cmd_backtest_report(argparse_ns(start=None, end=None, csv=None))
+    assert result == 0
+    out = capsys.readouterr().out
+    assert "pnl_by_size_multiplier:" in out
+    assert "(no rows)" in out
+
+
+def test_cmd_report_shows_size_multiplier_breakdown_for_populated_journal(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    from journal.trade_logger import TradeLogger
+
+    with TradeLogger() as tl:
+        tl.record_entry(
+            trade_id="t1", strategy="etf_premium", underlying="SPY", structure="short_strangle",
+            entry_ts="2025-01-01T00:00:00", expiration="2025-01-08", strikes=[480, 520],
+            entry_iv=0.2, entry_delta=0.2, credit_received=800.0, mode="backtest", size_multiplier=1.0,
+        )
+        tl.record_exit(trade_id="t1", exit_ts="2025-01-08T00:00:00", exit_price=50.0, exit_reason="expired", realized_pnl=100.0)
+        tl.record_entry(
+            trade_id="t2", strategy="etf_premium", underlying="SPY", structure="iron_condor",
+            entry_ts="2025-01-01T00:00:00", expiration="2025-01-08", strikes=[480, 520, 460, 540],
+            entry_iv=0.2, entry_delta=0.2, credit_received=200.0, mode="backtest", size_multiplier=3.0,
+        )
+        tl.record_exit(trade_id="t2", exit_ts="2025-01-08T00:00:00", exit_price=10.0, exit_reason="expired", realized_pnl=150.0)
+
+    result = alpha_bot_engine.cmd_report(argparse_ns(mode="backtest", start=None, end=None, csv=None))
+    assert result == 0
+    out = capsys.readouterr().out
+    assert "pnl_by_size_multiplier:" in out
+    assert "1.0" in out and "3.0" in out
+
+
 # -- end-to-end backtest smoke test (drives the real engine + strategy + journal) ---
 
 

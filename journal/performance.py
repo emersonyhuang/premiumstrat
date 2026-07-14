@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from backtest.report import compute_pnl_distribution, compute_win_rate
+from backtest.report import compute_pnl_by_size_multiplier, compute_pnl_distribution, compute_win_rate
 from journal.trade_logger import TradeLogger
 
 
@@ -100,6 +100,7 @@ def generate_performance_report(
         "win_rate": compute_win_rate(trades_df),
         "avg_pnl_per_trade": compute_avg_pnl_per_trade(trades_df),
         "pnl_distribution": compute_pnl_distribution(trades_df),
+        "pnl_by_size_multiplier": compute_pnl_by_size_multiplier(trades_df),
         "strategy_market_correlation": compute_strategy_market_correlation(trades_df, market_price_series),
         "portfolio_greeks_exposure": (
             compute_portfolio_greeks_exposure(leg_snapshots) if leg_snapshots is not None else None
@@ -118,5 +119,11 @@ def export_report_csv(report: dict, path: str | Path) -> None:
             if isinstance(value, dict):
                 for sub_key, sub_value in value.items():
                     writer.writerow([f"{key}.{sub_key}", sub_value])
+            elif isinstance(value, pd.DataFrame):
+                # e.g. pnl_by_size_multiplier: one bucket per row, keyed by its first column's value
+                bucket_col = value.columns[0]
+                for _, row in value.iterrows():
+                    for col in value.columns[1:]:
+                        writer.writerow([f"{key}[{row[bucket_col]}].{col}", row[col]])
             else:
                 writer.writerow([key, value])

@@ -17,11 +17,14 @@ def logger(tmp_path):
     tl.close()
 
 
-def _add_closed_trade(logger, trade_id, entry_ts, exit_ts, realized_pnl, credit_received=800.0, underlying="SPY", mode="backtest"):
+def _add_closed_trade(
+    logger, trade_id, entry_ts, exit_ts, realized_pnl, credit_received=800.0, underlying="SPY", mode="backtest",
+    size_multiplier=1.0,
+):
     logger.record_entry(
         trade_id=trade_id, strategy="etf_premium", underlying=underlying, structure="short_strangle",
         entry_ts=entry_ts, expiration="2025-01-08", strikes=[480, 520], entry_iv=0.20, entry_delta=0.20,
-        credit_received=credit_received, mode=mode,
+        credit_received=credit_received, mode=mode, size_multiplier=size_multiplier,
     )
     logger.record_exit(trade_id=trade_id, exit_ts=exit_ts, exit_price=50.0, exit_reason="expired", realized_pnl=realized_pnl)
 
@@ -114,3 +117,26 @@ def test_export_report_csv_flattens_nested_dicts(tmp_path, logger):
     content = out_path.read_text()
     assert "pnl_distribution.mean" in content
     assert "win_rate" in content
+
+
+def test_generate_performance_report_includes_pnl_by_size_multiplier(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0, size_multiplier=1.0)
+    _add_closed_trade(logger, "t2", "2025-01-08T00:00:00", "2025-01-15T00:00:00", 300.0, size_multiplier=3.0)
+
+    report = performance.generate_performance_report(logger, mode="backtest")
+    breakdown = report["pnl_by_size_multiplier"]
+    assert set(breakdown["size_multiplier"]) == {1.0, 3.0}
+    assert breakdown[breakdown["size_multiplier"] == 3.0].iloc[0]["total_pnl"] == pytest.approx(300.0)
+
+
+def test_export_report_csv_flattens_pnl_by_size_multiplier_dataframe(tmp_path, logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0, size_multiplier=1.0)
+    _add_closed_trade(logger, "t2", "2025-01-08T00:00:00", "2025-01-15T00:00:00", 300.0, size_multiplier=3.0)
+
+    report = performance.generate_performance_report(logger, mode="backtest")
+    out_path = tmp_path / "report.csv"
+    performance.export_report_csv(report, out_path)
+
+    content = out_path.read_text()
+    assert "pnl_by_size_multiplier[1.0].total_pnl" in content
+    assert "pnl_by_size_multiplier[3.0].total_pnl" in content

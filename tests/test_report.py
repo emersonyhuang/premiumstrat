@@ -17,11 +17,14 @@ def logger(tmp_path):
     tl.close()
 
 
-def _add_closed_trade(logger, trade_id, entry_ts, exit_ts, realized_pnl, underlying="SPY", entry_iv=0.20, mode="backtest"):
+def _add_closed_trade(
+    logger, trade_id, entry_ts, exit_ts, realized_pnl, underlying="SPY", entry_iv=0.20, mode="backtest",
+    size_multiplier=1.0,
+):
     logger.record_entry(
         trade_id=trade_id, strategy="etf_premium", underlying=underlying, structure="short_strangle",
         entry_ts=entry_ts, expiration="2025-01-08", strikes=[480, 520], entry_iv=entry_iv, entry_delta=0.20,
-        credit_received=800.0, mode=mode,
+        credit_received=800.0, mode=mode, size_multiplier=size_multiplier,
     )
     logger.record_exit(trade_id=trade_id, exit_ts=exit_ts, exit_price=50.0, exit_reason="expired", realized_pnl=realized_pnl)
 
@@ -105,6 +108,44 @@ def test_compute_avg_vrp_captured_with_flat_price_series_equals_entry_iv(logger)
 
     vrp = report.compute_avg_vrp_captured(trades, price_data={"SPY": flat_prices})
     assert vrp == pytest.approx(0.20, abs=1e-6)
+
+
+def test_compute_pnl_by_size_multiplier_groups_correctly(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0, size_multiplier=1.0)
+    _add_closed_trade(logger, "t2", "2025-01-08T00:00:00", "2025-01-15T00:00:00", -50.0, size_multiplier=1.0)
+    _add_closed_trade(logger, "t3", "2025-01-15T00:00:00", "2025-01-22T00:00:00", 300.0, size_multiplier=3.0)
+
+    trades = logger.get_trades(mode="backtest")
+    grouped = report.compute_pnl_by_size_multiplier(trades)
+
+    assert list(grouped.columns) == ["size_multiplier", "count", "win_rate", "mean_pnl", "total_pnl"]
+    assert len(grouped) == 2
+
+    baseline_row = grouped[grouped["size_multiplier"] == 1.0].iloc[0]
+    assert baseline_row["count"] == 2
+    assert baseline_row["win_rate"] == pytest.approx(0.5)
+    assert baseline_row["mean_pnl"] == pytest.approx(25.0)
+    assert baseline_row["total_pnl"] == pytest.approx(50.0)
+
+    scaled_row = grouped[grouped["size_multiplier"] == 3.0].iloc[0]
+    assert scaled_row["count"] == 1
+    assert scaled_row["win_rate"] == pytest.approx(1.0)
+    assert scaled_row["total_pnl"] == pytest.approx(300.0)
+
+
+def test_compute_pnl_by_size_multiplier_empty_when_no_closed_trades(logger):
+    grouped = report.compute_pnl_by_size_multiplier(logger.get_trades(mode="backtest"))
+    assert grouped.empty
+    assert list(grouped.columns) == ["size_multiplier", "count", "win_rate", "mean_pnl", "total_pnl"]
+
+
+def test_generate_report_includes_pnl_by_size_multiplier(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0, size_multiplier=1.0)
+    _add_closed_trade(logger, "t2", "2025-01-08T00:00:00", "2025-01-15T00:00:00", 200.0, size_multiplier=2.0)
+
+    result = report.generate_report(logger, mode="backtest")
+    breakdown = result["pnl_by_size_multiplier"]
+    assert set(breakdown["size_multiplier"]) == {1.0, 2.0}
 
 
 def test_generate_report_includes_disclaimer_and_stats(logger):
