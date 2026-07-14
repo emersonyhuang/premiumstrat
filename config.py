@@ -105,6 +105,10 @@ VRP_SIZING_MAX_SPREAD = 0.15  # VRP_Spread at which the multiplier reaches VRP_S
 VRP_SIZING_MAX_MULTIPLIER = 3.0
 VRP_SIZING_IRON_CONDOR_THRESHOLD = 1.5  # multiplier above which a naked strangle converts to a defined-risk iron condor
 VRP_SIZING_WING_DELTA = 0.05  # target delta for the iron condor's long protective wings
+VRP_SIZING_MAX_PLAUSIBLE_DECIMAL_VOL = 5.0  # 500% annualized; a real IV/RV reading is never legitimately above
+# this as a decimal fraction -- a value past it almost certainly means a units mismatch (e.g. a raw VIX
+# reading like 18.5 that was never divided by 100 into 0.185). _current_iv/_rolling_rv treat it as missing
+# data rather than silently sizing a position off what's almost certainly a percentage-point/decimal mixup.
 ETF_TRANCHE_COUNT = 3
 ETF_TRANCHE_WEIGHTS = [0.34, 0.33, 0.33]  # must sum to 1.0 and have ETF_TRANCHE_COUNT entries
 

@@ -300,7 +300,17 @@ class EtfPremiumStrategy:
         trimmed = iv_series[iv_series.index <= _pd_timestamp(as_of_date)]
         if trimmed.empty:
             return None
-        return float(trimmed.iloc[-1])
+        value = float(trimmed.iloc[-1])
+        if value > config.VRP_SIZING_MAX_PLAUSIBLE_DECIMAL_VOL:
+            logger.warning(
+                "Current IV for %s on %s is %.4f -- implausible as a decimal annualized vol "
+                "(expected e.g. 0.185 for 18.5%%). This almost always means the IV cache was "
+                "populated with raw percentage-point values (e.g. a VIX reading of 18.5 that was "
+                "never divided by 100). Treating as missing data rather than sizing off a units bug.",
+                ticker, as_of_date, value,
+            )
+            return None
+        return value
 
     def _rolling_rv(self, ticker: str, as_of_date) -> float | None:
         price_series = self.data_source.get_price_series(ticker)
@@ -308,16 +318,45 @@ class EtfPremiumStrategy:
         trimmed = rv_series[rv_series.index <= _pd_timestamp(as_of_date)].dropna()
         if trimmed.empty:
             return None
-        return float(trimmed.iloc[-1])
+        value = float(trimmed.iloc[-1])
+        if value > config.VRP_SIZING_MAX_PLAUSIBLE_DECIMAL_VOL:
+            logger.warning(
+                "Rolling %d-day realized vol for %s on %s is %.4f -- implausible as a decimal "
+                "annualized vol. This usually means the price history feeding it has a scale bug "
+                "(e.g. an unadjusted stock split). Treating as missing data rather than sizing off it.",
+                config.VRP_SIZING_RV_WINDOW_DAYS, ticker, as_of_date, value,
+            )
+            return None
+        return value
 
-    def _plan_dynamic_entry(self, ticker: str, as_of_date) -> TranchePlan | None:
-        """Computes VRP_Spread and builds a TranchePlan, or None if the trade should be skipped this cycle."""
+    def _measure_vrp(self, ticker: str, as_of_date) -> tuple[float, float, float, float | None] | None:
+        """
+        Fetches current_iv/rolling_rv, computes VRP_Spread and the resulting
+        size multiplier, and logs all four at DEBUG level — enable DEBUG
+        logging on this module (logging.getLogger("strategies.etf_premium"))
+        to watch VRP_Spread and size_multiplier bar-by-bar during a run.
+        Returns None if either input is unavailable (missing data, or an
+        implausible value flagged by _current_iv/_rolling_rv as a likely
+        units bug).
+        """
         current_iv = self._current_iv(ticker, as_of_date)
         rolling_rv = self._rolling_rv(ticker, as_of_date)
         if current_iv is None or rolling_rv is None:
             return None
         vrp_spread = vrp_sizing.compute_vrp_spread(current_iv, rolling_rv)
         multiplier = vrp_sizing.compute_size_multiplier(vrp_spread)
+        logger.debug(
+            "%s %s: current_iv=%.4f rolling_rv=%.4f VRP_Spread=%.4f size_multiplier=%s",
+            ticker, as_of_date, current_iv, rolling_rv, vrp_spread, multiplier,
+        )
+        return current_iv, rolling_rv, vrp_spread, multiplier
+
+    def _plan_dynamic_entry(self, ticker: str, as_of_date) -> TranchePlan | None:
+        """Computes VRP_Spread and builds a TranchePlan, or None if the trade should be skipped this cycle."""
+        measured = self._measure_vrp(ticker, as_of_date)
+        if measured is None:
+            return None
+        _current_iv, _rolling_rv, _vrp_spread, multiplier = measured
         if multiplier is None:
             return None
 
@@ -358,13 +397,8 @@ class EtfPremiumStrategy:
             logger.debug("Abandoning remaining tranches for %s: no longer passes the universe screen", ticker)
             state.tranche_plan = None
             return
-        current_iv = self._current_iv(ticker, as_of_date)
-        rolling_rv = self._rolling_rv(ticker, as_of_date)
-        if (
-            current_iv is None
-            or rolling_rv is None
-            or vrp_sizing.compute_vrp_spread(current_iv, rolling_rv) <= 0
-        ):
+        measured = self._measure_vrp(ticker, as_of_date)
+        if measured is None or measured[2] <= 0:  # measured[2] is vrp_spread
             logger.debug("Abandoning remaining tranches for %s: VRP_Spread is no longer positive", ticker)
             state.tranche_plan = None
             return

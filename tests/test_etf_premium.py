@@ -354,6 +354,88 @@ def test_current_iv_none_when_no_data_as_of_date():
     assert result is None
 
 
+# -- units-mismatch guard (raw percentage-point IV like 18.5 instead of 0.185) ---
+
+
+def test_current_iv_rejects_implausible_percentage_point_value(caplog):
+    # exactly the bug scenario reported: a VIX-style reading (18.5) that was
+    # never divided by 100 into a decimal fraction (0.185)
+    ivs = _flat_iv(300, level=18.5)
+    ds = FakeDataSource({"SPY": _price_series(300)}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+
+    with caplog.at_level("WARNING", logger="strategies.etf_premium"):
+        result = strategy._current_iv("SPY", ivs.index[100])
+
+    assert result is None  # treated as missing data, not sized off a units bug
+    assert any("implausible" in message and "18.5" in message for message in caplog.messages)
+
+
+def test_current_iv_accepts_legitimate_extreme_but_plausible_decimal_vol():
+    # a real 2024-08-05-style spike (VIX ~38.6% -> 0.386 decimal) must NOT trip the guard
+    ivs = _flat_iv(300, level=0.386)
+    ds = FakeDataSource({"SPY": _price_series(300)}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    result = strategy._current_iv("SPY", ivs.index[100])
+    assert result == pytest.approx(0.386)
+
+
+def test_rolling_rv_rejects_implausible_percentage_point_value(caplog):
+    # a price series whose realized vol comes out absurdly large (e.g. a data
+    # scale bug) should be treated the same way as an implausible IV
+    prices = _price_series(300, daily_sigma=2.0, seed=9)  # nonsensically huge daily moves
+    ds = FakeDataSource({"SPY": prices}, {"SPY": _flat_iv(300)}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+
+    with caplog.at_level("WARNING", logger="strategies.etf_premium"):
+        result = strategy._rolling_rv("SPY", prices.index[100])
+
+    assert result is None
+    assert any("implausible" in message for message in caplog.messages)
+
+
+def test_plan_dynamic_entry_skips_cleanly_when_iv_has_units_bug():
+    # end-to-end: the exact reported symptom must NOT reproduce as "always
+    # 1.0x" -- with the guard in place, a units-bugged IV cache instead
+    # produces no plan at all (fails safe rather than sizing off garbage)
+    ivs = _flat_iv(300, level=18.5)  # raw VIX points, not decimal
+    ds = FakeDataSource({"SPY": _price_series(300, daily_sigma=0.002, seed=11)}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+
+    plan = strategy._plan_dynamic_entry("SPY", ivs.index[280])
+    assert plan is None
+
+
+# -- bar-by-bar VRP_Spread / size_multiplier logging -----------------------------
+
+
+def test_measure_vrp_logs_iv_rv_spread_and_multiplier(caplog):
+    prices = _price_series(300, daily_sigma=0.002, seed=11)
+    ivs = _iv_series_high_history_recent_step_down(300)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    with caplog.at_level("DEBUG", logger="strategies.etf_premium"):
+        result = strategy._measure_vrp("SPY", as_of)
+
+    assert result is not None
+    current_iv, rolling_rv, vrp_spread, multiplier = result
+    logged = [m for m in caplog.messages if "SPY" in m and "VRP_Spread" in m]
+    assert len(logged) == 1
+    assert f"current_iv={current_iv:.4f}" in logged[0]
+    assert f"rolling_rv={rolling_rv:.4f}" in logged[0]
+    assert f"VRP_Spread={vrp_spread:.4f}" in logged[0]
+    assert f"size_multiplier={multiplier}" in logged[0]
+
+
+def test_measure_vrp_returns_none_and_skips_logging_the_spread_line_without_data():
+    ds = FakeDataSource({"SPY": _price_series(300)}, {"SPY": _flat_iv(300)}, _standard_chain())
+    strategy = EtfPremiumStrategy(ds)
+    result = strategy._measure_vrp("SPY", date(2020, 1, 1))  # before any history exists
+    assert result is None
+
+
 def test_rolling_rv_matches_vrp_screen_realized_vol():
     prices = _price_series(300, daily_sigma=0.01, seed=5)
     ds = FakeDataSource({"SPY": prices}, {"SPY": _flat_iv(300)}, _standard_chain())
