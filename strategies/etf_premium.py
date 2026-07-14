@@ -341,12 +341,13 @@ class EtfPremiumStrategy:
     def _measure_vrp(self, ticker: str, as_of_date) -> tuple[float, float, float, float | None] | None:
         """
         Fetches current_iv/rolling_rv, computes VRP_Spread and the resulting
-        size multiplier, and logs all four at DEBUG level — enable DEBUG
-        logging on this module (logging.getLogger("strategies.etf_premium"))
-        to watch VRP_Spread and size_multiplier bar-by-bar during a run.
-        Returns None if either input is unavailable (missing data, or an
-        implausible value flagged by _current_iv/_rolling_rv as a likely
-        units bug).
+        size multiplier, and logs ticker/IV/RV/Spread at INFO level via this
+        module's logger (logging.getLogger("strategies.etf_premium")) — enable
+        it (e.g. logging.basicConfig(level=logging.INFO)) to watch the signal
+        bar-by-bar during a run; it's silent by default like any other
+        unconfigured Python logger. Returns None if either input is
+        unavailable (missing data, or an implausible value flagged by
+        _current_iv/_rolling_rv as a likely units bug).
         """
         current_iv = self._current_iv(ticker, as_of_date)
         rolling_rv = self._rolling_rv(ticker, as_of_date)
@@ -355,17 +356,18 @@ class EtfPremiumStrategy:
         vrp_spread = vrp_sizing.compute_vrp_spread(current_iv, rolling_rv)
         multiplier = vrp_sizing.compute_size_multiplier(vrp_spread)
 
-        # Unconditional (not gated behind DEBUG logging) so it's guaranteed
-        # visible in the terminal for a short diagnostic test run. Variable
-        # names here are this file's usual snake_case (current_iv, rolling_rv,
-        # vrp_spread, multiplier) rather than the PascalCase used in the VRP
-        # spec's math notation — same values, same printed labels, just
-        # consistent with this module's existing style.
-        print(f"DEBUG SIZING | Ticker: {ticker} | IV: {current_iv:.4f} | RV: {rolling_rv:.4f} | Spread: {vrp_spread:.4f} | Multiplier: {multiplier}")
-
-        logger.debug(
-            "%s %s: current_iv=%.4f rolling_rv=%.4f VRP_Spread=%.4f size_multiplier=%s",
-            ticker, as_of_date, current_iv, rolling_rv, vrp_spread, multiplier,
+        # Uses this module's own logger (module-level `logger`, initialized
+        # below via logging.getLogger(__name__)) rather than print(), so
+        # output is timestamped/leveled and testable via caplog like every
+        # other diagnostic message in this file. NOTE: unlike print(), this
+        # is NOT visible by default — Python's root logger is WARNING-level
+        # with no handler until something calls logging.basicConfig() (this
+        # project doesn't, anywhere). Run with, e.g.:
+        #   import logging; logging.basicConfig(level=logging.INFO)
+        # before invoking the backtest to see this on the console.
+        logger.info(
+            "DEBUG SIZING | Ticker: %s | IV: %s | RV: %s | Spread: %s",
+            ticker, current_iv, rolling_rv, vrp_spread,
         )
         return current_iv, rolling_rv, vrp_spread, multiplier
 

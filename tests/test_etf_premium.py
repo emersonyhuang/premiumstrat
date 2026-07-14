@@ -409,39 +409,39 @@ def test_plan_dynamic_entry_skips_cleanly_when_iv_has_units_bug():
 # -- bar-by-bar VRP_Spread / size_multiplier logging -----------------------------
 
 
-def test_measure_vrp_logs_iv_rv_spread_and_multiplier(caplog):
+def test_measure_vrp_logs_debug_sizing_line_at_info_level(caplog):
     prices = _price_series(300, daily_sigma=0.002, seed=11)
     ivs = _iv_series_high_history_recent_step_down(300)
     ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
     strategy = EtfPremiumStrategy(ds)
     as_of = prices.index[280]
 
-    with caplog.at_level("DEBUG", logger="strategies.etf_premium"):
+    with caplog.at_level("INFO", logger="strategies.etf_premium"):
         result = strategy._measure_vrp("SPY", as_of)
 
     assert result is not None
     current_iv, rolling_rv, vrp_spread, multiplier = result
-    logged = [m for m in caplog.messages if "SPY" in m and "VRP_Spread" in m]
+    logged = [r for r in caplog.records if "DEBUG SIZING" in r.message]
     assert len(logged) == 1
-    assert f"current_iv={current_iv:.4f}" in logged[0]
-    assert f"rolling_rv={rolling_rv:.4f}" in logged[0]
-    assert f"VRP_Spread={vrp_spread:.4f}" in logged[0]
-    assert f"size_multiplier={multiplier}" in logged[0]
+    assert logged[0].levelname == "INFO"
+    expected = f"DEBUG SIZING | Ticker: SPY | IV: {current_iv} | RV: {rolling_rv} | Spread: {vrp_spread}"
+    assert logged[0].message == expected
 
 
-def test_measure_vrp_prints_debug_sizing_line_unconditionally(capsys):
+def test_measure_vrp_does_not_print_and_is_silent_without_logging_configured(capsys):
+    # regression guard: this diagnostic must go through the logger, not
+    # print() -- print() output would show up here even with no logging
+    # configuration, since capsys captures stdout regardless of log setup
     prices = _price_series(300, daily_sigma=0.002, seed=11)
     ivs = _iv_series_high_history_recent_step_down(300)
     ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
     strategy = EtfPremiumStrategy(ds)
     as_of = prices.index[280]
 
-    result = strategy._measure_vrp("SPY", as_of)  # no caplog/log-level setup -- must print regardless
+    strategy._measure_vrp("SPY", as_of)
 
-    current_iv, rolling_rv, vrp_spread, multiplier = result
     out = capsys.readouterr().out
-    expected = f"DEBUG SIZING | Ticker: SPY | IV: {current_iv:.4f} | RV: {rolling_rv:.4f} | Spread: {vrp_spread:.4f} | Multiplier: {multiplier}"
-    assert expected in out
+    assert "DEBUG SIZING" not in out
 
 
 def test_measure_vrp_returns_none_and_skips_logging_the_spread_line_without_data():
@@ -648,11 +648,11 @@ def test_on_bar_dynamic_sizing_stages_tranches_across_consecutive_days(monkeypat
     assert strategy.state["SPY"].open_trade_ids
 
 
-def test_on_bar_prints_sizing_signal_even_for_a_ticker_that_fails_the_screen(monkeypatch, logger, capsys):
+def test_on_bar_logs_sizing_signal_even_for_a_ticker_that_fails_the_screen(monkeypatch, logger, caplog):
     """
     Regression test for the reported bug: a ticker that ultimately isn't
     traded this bar (fails the pre-existing VRP screen, here) must still get
-    its VRP sizing signal measured and printed. Before the fix, _measure_vrp
+    its VRP sizing signal measured and logged. Before the fix, _measure_vrp
     was only reachable *after* the has_open_position/screen-pass gates, so a
     blocked ticker produced zero output.
     """
@@ -668,11 +668,11 @@ def test_on_bar_prints_sizing_signal_even_for_a_ticker_that_fails_the_screen(mon
     screen = strategy.screen_universe(as_of)
     assert "SPY" not in set(screen.loc[screen["passed"], "ticker"])  # confirm the scenario actually fails the screen
 
-    strategy.on_bar(engine, as_of)
+    with caplog.at_level("INFO", logger="strategies.etf_premium"):
+        strategy.on_bar(engine, as_of)
 
     assert logger.get_trades(mode="backtest").empty  # no trade was entered...
-    out = capsys.readouterr().out
-    assert "DEBUG SIZING | Ticker: SPY" in out  # ...but the signal was still measured and printed
+    assert any("DEBUG SIZING | Ticker: SPY" in m for m in caplog.messages)  # ...but the signal was still measured and logged
 
 
 def test_on_bar_prints_sizing_signal_even_when_ticker_already_has_an_open_position(monkeypatch, logger):
