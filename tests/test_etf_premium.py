@@ -646,3 +646,93 @@ def test_on_bar_dynamic_sizing_stages_tranches_across_consecutive_days(monkeypat
 
     assert strategy.state["SPY"].rotation_count == 0
     assert strategy.state["SPY"].open_trade_ids
+
+
+def test_on_bar_prints_sizing_signal_even_for_a_ticker_that_fails_the_screen(monkeypatch, logger, capsys):
+    """
+    Regression test for the reported bug: a ticker that ultimately isn't
+    traded this bar (fails the pre-existing VRP screen, here) must still get
+    its VRP sizing signal measured and printed. Before the fix, _measure_vrp
+    was only reachable *after* the has_open_position/screen-pass gates, so a
+    blocked ticker produced zero output.
+    """
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", True)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    prices = _price_series(300, daily_sigma=0.05, seed=6)  # loud realized vol -> fails mean_vrp > 0
+    ivs = _flat_iv(300, level=0.05)  # low IV relative to realized vol
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    screen = strategy.screen_universe(as_of)
+    assert "SPY" not in set(screen.loc[screen["passed"], "ticker"])  # confirm the scenario actually fails the screen
+
+    strategy.on_bar(engine, as_of)
+
+    assert logger.get_trades(mode="backtest").empty  # no trade was entered...
+    out = capsys.readouterr().out
+    assert "DEBUG SIZING | Ticker: SPY" in out  # ...but the signal was still measured and printed
+
+
+def test_on_bar_prints_sizing_signal_even_when_ticker_already_has_an_open_position(monkeypatch, logger):
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", True)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    prices = _price_series(300, daily_sigma=0.002, seed=11)
+    ivs = _iv_series_high_history_recent_step_down(300)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+    as_of = prices.index[280]
+
+    strategy.state["SPY"].open_trade_ids = ["already-open"]  # simulate an existing open position
+    calls = {"n": 0}
+    original = strategy._measure_vrp
+
+    def _counting_measure_vrp(ticker, d):
+        calls["n"] += 1
+        return original(ticker, d)
+
+    monkeypatch.setattr(strategy, "_measure_vrp", _counting_measure_vrp)
+
+    strategy.on_bar(engine, as_of)
+
+    assert calls["n"] == 1  # measured exactly once despite the ticker already having a position open
+    assert logger.get_trades(mode="backtest").empty  # and no second entry was attempted
+
+
+def test_on_bar_measures_each_ticker_exactly_once_per_bar(monkeypatch, logger):
+    """Guards against the double-measurement (and double-print) footgun the shared-measurement cache exists to avoid."""
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", True)
+    monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
+    prices = _price_series(300, daily_sigma=0.002, seed=11)
+    ivs = _iv_series_high_history_recent_step_down(300)
+    ds = FakeDataSource({"SPY": prices}, {"SPY": ivs}, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    calls = {"n": 0}
+    original = strategy._measure_vrp
+
+    def _counting_measure_vrp(ticker, d):
+        calls["n"] += 1
+        return original(ticker, d)
+
+    monkeypatch.setattr(strategy, "_measure_vrp", _counting_measure_vrp)
+
+    strategy.on_bar(engine, prices.index[280])
+
+    assert calls["n"] == 1
+
+
+def test_on_bar_skips_measurement_for_ticker_without_iv_proxy(monkeypatch, logger, caplog):
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", True)
+    monkeypatch.setattr(config, "ETF_BASKET", ["IWM"])  # not in the default IV_PROXY_SYMBOL_MAP
+    ds = FakeDataSource({"IWM": _price_series(300)}, {}, _standard_chain())  # no IV series configured at all
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    with caplog.at_level("DEBUG", logger="strategies.etf_premium"):
+        strategy.on_bar(engine, _price_series(300).index[100])  # must not crash with a KeyError/DataNotFoundError
+
+    assert any("no IV proxy configured" in m for m in caplog.messages)

@@ -50,6 +50,15 @@ def _to_date(value) -> date:
     return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
 
 
+# Distinct from None: a `measured` result of None is a legitimate outcome of
+# _measure_vrp (missing data / an implausible value flagged as a units bug),
+# not the same thing as "not measured yet, please compute it." Using None as
+# a "not yet computed" default would make those two cases indistinguishable
+# and cause a ticker with no valid VRP reading to be silently re-measured (and
+# re-printed) a second time by the entry/tranche-continuation call sites.
+_UNMEASURED = object()
+
+
 def next_weekly_expiration(as_of_date, target_dte: int | None = None, tolerance_days: int | None = None) -> date:
     """
     Finds the Friday expiration closest to `target_dte` calendar days out from
@@ -360,9 +369,15 @@ class EtfPremiumStrategy:
         )
         return current_iv, rolling_rv, vrp_spread, multiplier
 
-    def _plan_dynamic_entry(self, ticker: str, as_of_date) -> TranchePlan | None:
-        """Computes VRP_Spread and builds a TranchePlan, or None if the trade should be skipped this cycle."""
-        measured = self._measure_vrp(ticker, as_of_date)
+    def _plan_dynamic_entry(self, ticker: str, as_of_date, measured=_UNMEASURED) -> TranchePlan | None:
+        """
+        Computes VRP_Spread and builds a TranchePlan, or None if the trade
+        should be skipped this cycle. `measured` lets a caller that already
+        called _measure_vrp this bar (e.g. on_bar's unconditional per-ticker
+        pass) pass that result straight through instead of measuring twice.
+        """
+        if measured is _UNMEASURED:
+            measured = self._measure_vrp(ticker, as_of_date)
         if measured is None:
             return None
         _current_iv, _rolling_rv, _vrp_spread, multiplier = measured
@@ -391,22 +406,23 @@ class EtfPremiumStrategy:
         if plan.is_complete:
             self.state[ticker].tranche_plan = None
 
-    def _start_dynamic_entry(self, engine, ticker: str, as_of_date) -> None:
-        plan = self._plan_dynamic_entry(ticker, as_of_date)
+    def _start_dynamic_entry(self, engine, ticker: str, as_of_date, measured=_UNMEASURED) -> None:
+        plan = self._plan_dynamic_entry(ticker, as_of_date, measured=measured)
         if plan is None:
             return
         state = self.state.setdefault(ticker, EtfPremiumState())
         state.tranche_plan = plan
         self._enter_next_tranche(engine, ticker, as_of_date, plan)
 
-    def _continue_tranche_plan(self, engine, ticker: str, as_of_date, passed: set) -> None:
+    def _continue_tranche_plan(self, engine, ticker: str, as_of_date, passed: set, measured=_UNMEASURED) -> None:
         state = self.state[ticker]
         plan = state.tranche_plan
         if ticker not in passed:
             logger.debug("Abandoning remaining tranches for %s: no longer passes the universe screen", ticker)
             state.tranche_plan = None
             return
-        measured = self._measure_vrp(ticker, as_of_date)
+        if measured is _UNMEASURED:
+            measured = self._measure_vrp(ticker, as_of_date)
         if measured is None or measured[2] <= 0:  # measured[2] is vrp_spread
             logger.debug("Abandoning remaining tranches for %s: VRP_Spread is no longer positive", ticker)
             state.tranche_plan = None
@@ -420,8 +436,31 @@ class EtfPremiumStrategy:
         screen = self.screen_universe(as_of_date)
         passed = set(screen.loc[screen["passed"], "ticker"]) if not screen.empty else set()
 
+        measured_by_ticker: dict[str, tuple | None] = {}
         if config.ETF_DYNAMIC_SIZING_ENABLED:
-            # Advance any in-progress tranche plans first, so a ticker with a
+            # Measure (and print/log, via _measure_vrp) the VRP sizing signal
+            # for every basket ticker, once, unconditionally — BEFORE any of
+            # the trading-decision gates below. Those gates (has_open_position,
+            # ticker not in passed, rotation_count) decide whether we *act* on
+            # the signal; they must not decide whether we *see* it, or a
+            # ticker that's blocked from trading this bar would never print
+            # at all, which is exactly the bug being fixed here. The result is
+            # cached per ticker and threaded into _continue_tranche_plan /
+            # _start_dynamic_entry below so each ticker is only measured (and
+            # printed) once per bar, not twice.
+            for ticker in config.ETF_BASKET:
+                if ticker not in IV_PROXY_SYMBOL_MAP:
+                    # Same reasoning as screen_universe(): no configured IV
+                    # proxy means no IV cache file to load at all —
+                    # get_iv_series would raise DataNotFoundError.
+                    logger.debug(
+                        "Skipping VRP sizing measurement for %s: no IV proxy configured (see IV_PROXY_SYMBOL_MAP)",
+                        ticker,
+                    )
+                    continue
+                measured_by_ticker[ticker] = self._measure_vrp(ticker, as_of_date)
+
+            # Advance any in-progress tranche plans next, so a ticker with a
             # plan that just completed is correctly seen as "no longer open
             # for new entries this bar" below, not double-entered. A plan
             # whose most recent tranche was already entered *today* (e.g. by
@@ -432,7 +471,9 @@ class EtfPremiumStrategy:
                 state = self.state.setdefault(ticker, EtfPremiumState())
                 plan = state.tranche_plan
                 if plan is not None and not plan.is_complete and plan.last_tranche_date != as_of_date:
-                    self._continue_tranche_plan(engine, ticker, as_of_date, passed)
+                    self._continue_tranche_plan(
+                        engine, ticker, as_of_date, passed, measured=measured_by_ticker.get(ticker, _UNMEASURED)
+                    )
 
         for ticker in config.ETF_BASKET:
             state = self.state.setdefault(ticker, EtfPremiumState())
@@ -445,7 +486,9 @@ class EtfPremiumStrategy:
                 state.rotation_count = 0
 
             if config.ETF_DYNAMIC_SIZING_ENABLED:
-                self._start_dynamic_entry(engine, ticker, as_of_date)
+                self._start_dynamic_entry(
+                    engine, ticker, as_of_date, measured=measured_by_ticker.get(ticker, _UNMEASURED)
+                )
             else:
                 self.enter_position(engine, ticker, as_of_date)
 
