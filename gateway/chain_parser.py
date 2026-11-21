@@ -10,12 +10,15 @@ engine's modeled-chain path. Only `fetch_option_chain_snapshot` touches the gate
 """
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
 
 import config
+
+logger = logging.getLogger(__name__)
 
 CHAIN_COLUMNS = [
     "code",
@@ -101,18 +104,34 @@ def build_normalized_chain(
 
     merged = chain_df.merge(snapshot_df, on="code", how="inner")
     if merged.empty:
+        logger.debug(
+            "build_normalized_chain: 0 rows after merging %d chain rows with %d snapshot rows on 'code' "
+            "-- codes didn't match at all (check code formatting), not a liquidity issue",
+            len(chain_df), len(snapshot_df),
+        )
         return pd.DataFrame(columns=CHAIN_COLUMNS)
 
     merged["mid"] = ((merged["bid"] + merged["ask"]) / 2).round(2)
     merged["dte"] = merged["expiration"].apply(lambda d: (d - quote_date).days)
 
-    liquid = merged["bid"] > 0
+    has_bid = merged["bid"] > 0
     with np.errstate(divide="ignore", invalid="ignore"):
         spread_pct = (merged["ask"] - merged["bid"]) / merged["mid"]
-    liquid &= spread_pct <= max_spread_pct
-    liquid &= merged["mid"] > 0
+    within_spread = spread_pct <= max_spread_pct
+    has_mid = merged["mid"] > 0
+    liquid = has_bid & within_spread & has_mid
 
     filtered = merged.loc[liquid].copy()
+    if filtered.empty:
+        logger.debug(
+            "build_normalized_chain: filtered %d merged rows down to 0 -- "
+            "%d/%d had no bid, %d/%d exceeded max_spread_pct=%.2f (min observed spread_pct=%.3f), %d/%d had no mid",
+            len(merged),
+            (~has_bid).sum(), len(merged),
+            (~within_spread & has_bid).sum(), len(merged), max_spread_pct,
+            spread_pct[has_bid].min() if has_bid.any() else float("nan"),
+            (~has_mid).sum(), len(merged),
+        )
     filtered = filtered.rename(columns={"strike": "strike"})
     return filtered[CHAIN_COLUMNS].reset_index(drop=True)
 

@@ -7,7 +7,28 @@ __pycache__/
 venv/
 backtest/_cache/
 journal/*.sqlite3
+journal/*.sqlite3.archived*
 journal/*.db
 *.csv
 !tests/**/*.csv
 control/STOP
+
+# Runtime/operational state and output -- generated, re-created per machine,
+# not source. output/ in particular holds derived CSVs/JSONs and numbered
+# .bak_pre_vNN backups of a pipeline summary file, not distinct code versions.
+*.log
+logs/
+output/
+control/*.txt
+control/heartbeat.txt
+
+# scratchpad/ holds this project's research scripts (kept -- real work) plus
+# their throwaway data outputs and API-response dumps (not kept -- bulky,
+# regenerable by re-running the scripts, and at least one log here has
+# previously captured a raw API key in a logged request URL).
+scratchpad/*.csv
+scratchpad/*.json
+scratchpad/*.log
+scratchpad/*.sqlite3
+scratchpad/*.txt
+scratchpad/__pycache__/

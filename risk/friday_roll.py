@@ -2,11 +2,21 @@
 Educational/operational tool only. Not financial advice. Past strategy descriptions
 are not guarantees of future performance.
 
-Systematic Friday roll / assignment-avoidance for ETF Premium Strategy positions.
-For each open strangle expiring today: let it expire worthless (or close it for a
-de minimis debit) if the underlying is comfortably outside both short strikes,
-otherwise close the at-risk leg(s) to avoid assignment — then open the next
-weekly strangle via the exact same entry rules in strategies/etf_premium.py.
+Two related but distinct position-management jobs for ETF Premium Strategy
+positions, both living here since both are about closing an already-open
+position (as opposed to strategies/etf_premium.py, which only ever opens new
+ones):
+
+  - run_friday_roll: for each open strangle expiring TODAY, let it expire
+    worthless (or close it for a de minimis debit) if the underlying is
+    comfortably outside both short strikes, otherwise close the at-risk leg(s)
+    to avoid assignment — then open the next weekly strangle via the exact
+    same entry rules in strategies/etf_premium.py.
+
+  - check_early_exits: for every OTHER open position (not expiring today),
+    re-prices it against today's chain and applies risk.bankroll.evaluate_exit's
+    mechanical stop-loss / profit-target rules. Should run every trading day,
+    not just Fridays — see its own docstring.
 
 Roll parameters are always the same static config values regardless of whether the
 prior week was a winner or a loser — this module never auto-escalates size or delta
@@ -19,6 +29,7 @@ from datetime import date, datetime
 import config
 from backtest import fills
 from journal.trade_logger import TradeLogger
+from risk import bankroll
 from risk.bankroll import position_risk
 from strategies.etf_premium import EtfPremiumState, EtfPremiumStrategy
 
@@ -108,6 +119,108 @@ def close_expiring_position(engine, trade_id: str, proposal, decision: str, spot
         realized_pnl=realized_pnl,
     )
     return realized_pnl
+
+
+def estimate_cost_to_close(engine, proposal, chain_df) -> float | None:
+    """
+    Current cost to close this proposal's entire position TODAY, simulating a
+    real fill (via engine.fill_leg — the same slippage model
+    close_expiring_position uses for an at-risk buyback) for each leg: buying
+    back each SHORT leg (a real cost) net of selling each LONG leg (a real
+    proceed — an iron condor's protective wings get unwound too when closing
+    the whole position early, not left on by themselves). Returns None — not
+    0.0 — if any leg's exact strike/call_put isn't found on `chain_df` (this
+    project's real chain data can thin out through a position's own holding
+    period); callers should treat None as "can't honestly price a close
+    today," not silently skip the stop-loss check by treating it as free.
+    """
+    total = 0.0
+    for leg in proposal.legs:
+        row = chain_df[(chain_df["call_put"] == leg.call_put) & (chain_df["strike"] == leg.strike)]
+        if row.empty:
+            return None
+        mid = float(row.iloc[0]["mid"])
+        if leg.side == "SHORT":
+            total += engine.fill_leg(mid, "BUY") * leg.qty
+        else:
+            total -= engine.fill_leg(mid, "SELL") * leg.qty
+    return total * proposal.contract_multiplier
+
+
+def check_early_exits(engine, strategy: EtfPremiumStrategy, as_of_date, mode: str | None = None) -> list[dict]:
+    """
+    For every ticker with an open ETF-premium position NOT expiring today
+    (today's scheduled expirations are run_friday_roll's job, above), re-prices
+    each open tranche against today's chain and runs risk.bankroll.evaluate_exit
+    (mechanical stop-loss / profit-target rules) against it. This project's
+    STOP_LOSS_MULTIPLE_OF_CREDIT / PROFIT_TARGET_PCT_OF_MAX_CREDIT config values
+    (risk/bankroll.py) existed from the start but, before this function, nothing
+    in the ETF Premium strategy's daily loop ever actually called
+    bankroll.evaluate_exit — a position rode to its scheduled Friday expiration
+    regardless of how far it moved against (or in favor of) you in between.
+
+    A ticker whose chain can't be priced today (None from estimate_cost_to_close,
+    or an empty chain) is left alone this bar rather than forced to exit or
+    silently assumed fine — same "don't decide without real data" principle used
+    throughout this project. A ticker that exits ALL of its open tranches this way
+    has its state reset (EtfPremiumState(rotation_count=...)) so it's immediately
+    eligible for a fresh entry next bar via the normal VRP screen, preserving its
+    existing rotation_count (this isn't a rotation-cycle completion, so the
+    rotation budget itself is untouched).
+    """
+    mode = mode or config.MODE
+    as_of_date = _to_date(as_of_date)
+    results = []
+
+    for ticker, state in list(strategy.state.items()):
+        if not state.open_trade_ids or state.expiration == as_of_date:
+            continue  # no open position, or today IS its scheduled roll -- run_friday_roll handles that
+
+        chain = strategy.data_source.get_chain(ticker, state.expiration, as_of_date)
+        if chain.empty:
+            continue
+
+        keep_ids, keep_proposals = [], []
+        for trade_id, proposal in zip(state.open_trade_ids, state.proposals):
+            cost_to_close = estimate_cost_to_close(engine, proposal, chain)
+            if cost_to_close is None:
+                keep_ids.append(trade_id)
+                keep_proposals.append(proposal)
+                continue
+
+            reason = bankroll.evaluate_exit(
+                trade_id=trade_id,
+                structure=proposal.structure,
+                credit_received=proposal.credit_received,
+                cost_to_close=cost_to_close,
+                logger=engine.logger,
+                mode=mode,
+            )
+            if reason is None:
+                keep_ids.append(trade_id)
+                keep_proposals.append(proposal)
+                continue
+
+            realized_pnl = proposal.credit_received - cost_to_close
+            engine.exit_trade(
+                trade_id=trade_id,
+                exit_ts=as_of_date.isoformat(),
+                exit_price=cost_to_close,
+                exit_reason=reason,
+                realized_pnl=realized_pnl,
+            )
+            results.append({"ticker": ticker, "trade_id": trade_id, "realized_pnl": realized_pnl, "reason": reason})
+
+        if len(keep_ids) == len(state.open_trade_ids):
+            continue  # nothing exited this bar for this ticker
+
+        if keep_ids:
+            state.open_trade_ids = keep_ids
+            state.proposals = keep_proposals
+        else:
+            strategy.state[ticker] = EtfPremiumState(rotation_count=state.rotation_count)
+
+    return results
 
 
 def log_margin_sequencing(logger: TradeLogger, engine, ticker: str, new_position_risk: float, as_of_date, mode: str) -> None:
@@ -232,5 +345,6 @@ class EtfPremiumWithRoll:
         self.mode = mode
 
     def on_bar(self, engine, as_of_date) -> None:
+        check_early_exits(engine, self.strategy, as_of_date, mode=self.mode or config.MODE)
         run_friday_roll(engine, self.strategy, as_of_date, mode=self.mode or config.MODE)
         self.strategy.on_bar(engine, as_of_date)

@@ -39,6 +39,7 @@ class TradeProposal:
     max_theoretical_loss: float | None = None  # set directly for defined-risk structures;
     # if None, risk is computed via the stress scenario in stress_loss()
     size_multiplier: float = 1.0  # VRP-driven sizing multiplier that produced this proposal's qty (see risk/vrp_sizing.py); 1.0 for flat-sizing (dynamic sizing disabled)
+    bpr: float = 0.0  # total Buying-Power-Reduction this proposal consumes (see risk/position_sizing.py); 0.0 for flat-sizing (dynamic sizing disabled), where the older stress-based bankroll.position_risk gate is the only capital gate in effect
 
 
 @dataclass
@@ -193,7 +194,10 @@ def evaluate_exit(
     numeric inputs that drove it.
     """
     mode = mode or config.MODE
-    is_credit_structure = structure in ("short_strangle", "short_straddle")
+    # "iron_condor" is still a net-credit structure (a short strangle plus long
+    # protective wings) -- the wings only cap max loss, they don't change how the
+    # stop-loss/profit-target percentage rules apply to credit_received/cost_to_close.
+    is_credit_structure = structure in ("short_strangle", "short_straddle", "iron_condor")
 
     reason = None
     if is_credit_structure:

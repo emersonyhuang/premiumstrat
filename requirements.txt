@@ -1,6 +1,9 @@
 moomoo-api
+ib_async
 pandas
 numpy
+scipy
 python-dotenv
 pytest
 yfinance
+requests

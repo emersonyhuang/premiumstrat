@@ -27,24 +27,6 @@ class FakeQuoteCtx:
 
         return moomoo.RET_OK, {"market_us": "OPEN"}
 
-    def request_history_kline(self, code, start=None, end=None, ktype=None, autype=None, max_count=None, page_req_key=None):
-        import moomoo
-        import pandas as pd
-
-        df = pd.DataFrame(
-            {
-                "code": [code, code],
-                "time_key": ["2024-01-02", "2024-01-03"],
-                "close": [100.0, 101.5],
-            }
-        )
-        return moomoo.RET_OK, df, None
-
-    def get_history_kl_quota(self, get_detail=False):
-        import moomoo
-
-        return moomoo.RET_OK, (10, 990, [])
-
     def close(self):
         self.closed = True
 
@@ -116,25 +98,6 @@ def test_get_market_snapshot_returns_data():
     assert data[0]["code"] == "US.SPY250718C500000"
 
 
-def test_request_history_kline_returns_dataframe_and_page_key():
-    client = MoomooClient(mode="backtest")
-    df, next_key = client.request_history_kline("US.SPY", start="2024-01-01", end="2024-01-03")
-    assert list(df["close"]) == [100.0, 101.5]
-    assert next_key is None
-
-
-def test_request_history_kline_works_in_backtest_mode_no_trade_context_needed():
-    # historical K-line is quote-only; must not require paper mode or unlocking
-    client = MoomooClient(mode="backtest")
-    client.request_history_kline("US.SPY", start="2024-01-01", end="2024-01-03")
-    assert client._trade_ctx is None
-
-
-def test_get_history_kl_quota_returns_named_fields():
-    client = MoomooClient(mode="backtest")
-    quota = client.get_history_kl_quota()
-    assert quota == {"used_quota": 10, "remain_quota": 990, "detail_list": []}
-
 
 def test_backtest_mode_cannot_construct_trade_context():
     client = MoomooClient(mode="backtest")
@@ -145,7 +108,7 @@ def test_backtest_mode_cannot_construct_trade_context():
 def test_backtest_mode_cannot_place_order():
     client = MoomooClient(mode="backtest")
     with pytest.raises(RuntimeError):
-        client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", trd_side="SELL")
+        client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", side="SELL")
 
 
 def test_paper_mode_unlock_trade_uses_md5_env_var(monkeypatch):
@@ -165,7 +128,7 @@ def test_paper_mode_unlock_trade_fails_without_env_var(monkeypatch):
 def test_paper_mode_place_order_requires_unlock_first():
     client = MoomooClient(mode="paper")
     with pytest.raises(GatewayError):
-        client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", trd_side="SELL")
+        client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", side="SELL")
 
 
 def test_paper_mode_place_order_routes_to_simulate_env():
@@ -173,10 +136,28 @@ def test_paper_mode_place_order_routes_to_simulate_env():
 
     client = MoomooClient(mode="paper")
     client.unlock_trade()
-    result = client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", trd_side="SELL")
+    result = client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", side="SELL")
     assert result == "sim-1"
     trade_ctx = client._trade_ctx
     assert trade_ctx.placed_orders[0][5] == moomoo.TrdEnv.SIMULATE
+
+
+def test_paper_mode_place_order_maps_plain_side_string_to_native_trd_side_enum():
+    """
+    place_order's public contract is a plain "BUY"/"SELL" string (see its
+    docstring) -- this is what makes execution/order_router.py broker-agnostic.
+    The mapping to Moomoo's own TrdSide enum must happen inside place_order.
+    """
+    import moomoo
+
+    client = MoomooClient(mode="paper")
+    client.unlock_trade()
+    client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", side="SELL")
+    client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", side="BUY")
+
+    trade_ctx = client._trade_ctx
+    assert trade_ctx.placed_orders[0][3] == moomoo.TrdSide.SELL
+    assert trade_ctx.placed_orders[1][3] == moomoo.TrdSide.BUY
 
 
 def test_cancel_order_uses_modify_order_op_cancel():
@@ -184,7 +165,7 @@ def test_cancel_order_uses_modify_order_op_cancel():
 
     client = MoomooClient(mode="paper")
     client.unlock_trade()
-    client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", trd_side="SELL")
+    client.place_order(price=1.0, qty=1, code="US.SPY250718C500000", side="SELL")
     client.cancel_order(order_id="sim-1", qty=1, price=1.0)
 
     trade_ctx = client._trade_ctx

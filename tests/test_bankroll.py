@@ -191,6 +191,16 @@ def test_evaluate_exit_credit_structure_no_trigger_returns_none(logger):
     assert logger.get_decisions().empty
 
 
+def test_evaluate_exit_iron_condor_is_treated_as_credit_structure(logger):
+    # a defined-risk iron condor is still a net-credit structure -- the wings
+    # only cap max loss, they don't change the stop-loss/profit-target rules
+    reason = bankroll.evaluate_exit(
+        trade_id="t1", structure="iron_condor", credit_received=200.0, cost_to_close=500.0,
+        logger=logger, mode="backtest",
+    )
+    assert reason == "stop_loss"
+
+
 def test_evaluate_exit_debit_structure_requires_entry_debit():
     with pytest.raises(ValueError):
         bankroll.evaluate_exit(

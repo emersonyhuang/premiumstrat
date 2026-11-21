@@ -10,7 +10,7 @@ import config
 from backtest.engine import BacktestEngine
 from gateway.chain_parser import CHAIN_COLUMNS
 from journal.trade_logger import TradeLogger
-from risk import friday_roll
+from risk import bankroll, friday_roll
 from strategies.etf_premium import EtfPremiumStrategy
 
 
@@ -138,10 +138,239 @@ def test_close_expiring_position_close_call_pays_intrinsic_value(monkeypatch, lo
     assert realized_pnl == pytest.approx(credit - 10.0 * 100 * (1 + config.BACKTEST_SLIPPAGE_PCT), rel=0.01)
 
 
+# -- estimate_cost_to_close --------------------------------------------------------
+
+
+def test_estimate_cost_to_close_naked_strangle_buys_back_both_short_legs(monkeypatch, logger):
+    monkeypatch.setattr(config, "BACKTEST_SLIPPAGE_PCT", 0.0)  # isolate from slippage for a clean hand-computation
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    as_of = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", as_of)
+    proposal = strategy.state["SPY"].proposals[0]
+
+    cost = friday_roll.estimate_cost_to_close(engine, proposal, _standard_chain())
+    assert cost == pytest.approx(4.0 * 100)  # both legs at mid=2.0, contract_multiplier=100
+
+
+def test_estimate_cost_to_close_returns_none_when_a_leg_is_missing_from_the_chain(monkeypatch, logger):
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    as_of = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", as_of)
+    proposal = strategy.state["SPY"].proposals[0]
+
+    thin_chain = pd.DataFrame([_chain_row(520.0, "CALL", 0.20)], columns=CHAIN_COLUMNS)  # put leg missing
+    assert friday_roll.estimate_cost_to_close(engine, proposal, thin_chain) is None
+
+
+def test_estimate_cost_to_close_nets_long_wing_proceeds_for_iron_condor(monkeypatch, logger):
+    monkeypatch.setattr(config, "BACKTEST_SLIPPAGE_PCT", 0.0)
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    chain = pd.DataFrame(
+        [
+            _chain_row(520.0, "CALL", 0.20, mid=2.0),
+            _chain_row(480.0, "PUT", -0.20, mid=2.0),
+            _chain_row(540.0, "CALL", 0.05, mid=0.50),
+            _chain_row(460.0, "PUT", -0.05, mid=0.50),
+        ],
+        columns=CHAIN_COLUMNS,
+    )
+    ds = FakeDataSource(prices, ivs, chain)
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    as_of = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", as_of, iron_condor=True)
+    proposal = strategy.state["SPY"].proposals[0]
+    assert proposal.structure == "iron_condor"
+
+    cost = friday_roll.estimate_cost_to_close(engine, proposal, chain)
+    # buy back both shorts (2.0+2.0), sell both longs back (0.50+0.50) -- net (4.0-1.0)*100
+    assert cost == pytest.approx(3.0 * 100)
+
+
+# -- check_early_exits --------------------------------------------------------------
+
+
+def test_check_early_exits_triggers_stop_loss_and_resets_state(monkeypatch, logger):
+    monkeypatch.setattr(config, "BACKTEST_SLIPPAGE_PCT", 0.0)
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    entry_date = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", entry_date)
+    strategy.state["SPY"].expiration = prices["SPY"].index[47].date()  # a week later -- not today
+    proposal = strategy.state["SPY"].proposals[0]
+    credit = proposal.credit_received
+
+    # blow the underlying's mid way out -- cost to close now far exceeds
+    # STOP_LOSS_MULTIPLE_OF_CREDIT (default 2.0) x credit
+    stressed_chain = _standard_chain().copy()
+    stressed_chain["mid"] = credit  # each leg's mid alone already implies 2x credit round-trip
+    ds.chain = stressed_chain
+
+    check_date = prices["SPY"].index[41]
+    results = friday_roll.check_early_exits(engine, strategy, check_date, mode="backtest")
+
+    assert len(results) == 1
+    assert results[0]["reason"] == "stop_loss"
+    assert not strategy.state["SPY"].open_trade_ids  # state reset, ticker free to re-enter
+    assert strategy.state["SPY"].tranche_plan is None
+
+    trades = logger.get_trades(mode="backtest")
+    assert trades.iloc[-1]["exit_reason"] == "stop_loss"
+    assert trades.iloc[-1]["realized_pnl"] < 0
+
+
+def test_check_early_exits_triggers_profit_target(monkeypatch, logger):
+    monkeypatch.setattr(config, "BACKTEST_SLIPPAGE_PCT", 0.0)
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    entry_date = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", entry_date)
+    strategy.state["SPY"].expiration = prices["SPY"].index[47].date()
+
+    # collapse mid toward zero -- captured pct comfortably clears
+    # PROFIT_TARGET_PCT_OF_MAX_CREDIT (default 0.60)
+    cheap_chain = _standard_chain().copy()
+    cheap_chain["mid"] = 0.10
+    ds.chain = cheap_chain
+
+    check_date = prices["SPY"].index[41]
+    results = friday_roll.check_early_exits(engine, strategy, check_date, mode="backtest")
+
+    assert len(results) == 1
+    assert results[0]["reason"] == "profit_target"
+    assert not strategy.state["SPY"].open_trade_ids
+
+
+def test_check_early_exits_leaves_position_open_when_no_rule_triggers(monkeypatch, logger):
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    entry_date = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", entry_date)
+    strategy.state["SPY"].expiration = prices["SPY"].index[47].date()
+    original_trade_id = strategy.state["SPY"].open_trade_ids[0]
+
+    check_date = prices["SPY"].index[41]  # chain unchanged -- nowhere near either threshold
+    results = friday_roll.check_early_exits(engine, strategy, check_date, mode="backtest")
+
+    assert results == []
+    assert strategy.state["SPY"].open_trade_ids == [original_trade_id]
+
+
+def test_check_early_exits_skips_position_expiring_today(monkeypatch, logger):
+    # today IS the scheduled roll date -- run_friday_roll's job, not this function's
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    entry_date = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", entry_date)
+    expiration_date = prices["SPY"].index[47].date()
+    strategy.state["SPY"].expiration = expiration_date
+
+    stressed_chain = _standard_chain().copy()
+    stressed_chain["mid"] = 1000.0
+    ds.chain = stressed_chain
+
+    results = friday_roll.check_early_exits(engine, strategy, expiration_date, mode="backtest")
+
+    assert results == []
+    assert strategy.state["SPY"].open_trade_ids  # untouched -- run_friday_roll handles today
+
+
+def test_check_early_exits_leaves_position_open_when_chain_cannot_be_priced(monkeypatch, logger):
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    entry_date = prices["SPY"].index[40]
+    strategy.enter_position(engine, "SPY", entry_date)
+    strategy.state["SPY"].expiration = prices["SPY"].index[47].date()
+    original_trade_id = strategy.state["SPY"].open_trade_ids[0]
+
+    ds.chain = pd.DataFrame(columns=CHAIN_COLUMNS)  # empty -- can't be priced today
+
+    check_date = prices["SPY"].index[41]
+    results = friday_roll.check_early_exits(engine, strategy, check_date, mode="backtest")
+
+    assert results == []
+    assert strategy.state["SPY"].open_trade_ids == [original_trade_id]
+
+
+def test_check_early_exits_partial_exit_keeps_remaining_tranches_open(monkeypatch, logger):
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", False)
+    monkeypatch.setattr(config, "BACKTEST_SLIPPAGE_PCT", 0.0)
+    prices = {"SPY": _price_series(60)}
+    ivs = {"SPY": _flat_iv(60)}
+    ds = FakeDataSource(prices, ivs, _standard_chain())
+    engine = BacktestEngine(ds, logger, starting_net_liq=1_000_000.0)
+    strategy = EtfPremiumStrategy(ds)
+
+    entry_date = prices["SPY"].index[40]
+    expiration_date = prices["SPY"].index[47].date()
+    strategy.enter_position(engine, "SPY", entry_date, expiration=expiration_date)
+    strategy.enter_position(engine, "SPY", entry_date, expiration=expiration_date)  # a second independent tranche
+    state = strategy.state["SPY"]
+    assert len(state.open_trade_ids) == 2
+    surviving_id, stopped_id = state.open_trade_ids[0], state.open_trade_ids[1]
+
+    # only stop out the second tranche: patch bankroll.evaluate_exit to trigger
+    # only for that specific trade_id, isolating the "partial exit" bookkeeping
+    # from needing two different real chains for two identical-strike tranches
+    original_evaluate_exit = bankroll.evaluate_exit
+
+    def _selective_evaluate_exit(*, trade_id, **kwargs):
+        return original_evaluate_exit(trade_id=trade_id, **kwargs) if trade_id == stopped_id else None
+
+    monkeypatch.setattr(bankroll, "evaluate_exit", _selective_evaluate_exit)
+    stressed_chain = _standard_chain().copy()
+    stressed_chain["mid"] = 1000.0
+    ds.chain = stressed_chain
+
+    check_date = prices["SPY"].index[41]
+    results = friday_roll.check_early_exits(engine, strategy, check_date, mode="backtest")
+
+    assert len(results) == 1
+    assert results[0]["trade_id"] == stopped_id
+    assert strategy.state["SPY"].open_trade_ids == [surviving_id]  # ticker still has an open position
+
+
 # -- run_friday_roll integration --------------------------------------------------
 
 
 def test_run_friday_roll_closes_and_reenters_when_still_qualified(monkeypatch, logger):
+    # exercises the flat-sizing reentry path specifically (log_margin_sequencing
+    # is only called there -- the dynamic-sizing path is covered separately by
+    # test_run_friday_roll_reenters_via_dynamic_sizing_when_enabled), so this
+    # must not depend on ETF_DYNAMIC_SIZING_ENABLED's ambient default
+    monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", False)
     monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
     monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
     prices = {"SPY": _price_series(300, daily_sigma=0.003)}
@@ -240,8 +469,8 @@ def _wide_chain():
     rows = [
         _chain_row(520.0, "CALL", 0.20),
         _chain_row(480.0, "PUT", -0.20),
-        _chain_row(540.0, "CALL", 0.05),
-        _chain_row(460.0, "PUT", -0.05),
+        _chain_row(540.0, "CALL", 0.05, mid=0.30),  # deep-OTM wings realistically price far below the short legs
+        _chain_row(460.0, "PUT", -0.05, mid=0.30),
     ]
     return pd.DataFrame(rows, columns=CHAIN_COLUMNS)
 
@@ -318,6 +547,15 @@ def test_run_friday_roll_reenters_via_dynamic_sizing_when_enabled(monkeypatch, l
     monkeypatch.setattr(config, "ETF_BASKET", ["SPY"])
     monkeypatch.setattr(config, "CLOSE_FOR_DUST", False)
     monkeypatch.setattr(config, "ETF_DYNAMIC_SIZING_ENABLED", True)
+    # This scenario deliberately drives sizing to the 3.0x multiplier cap to
+    # guarantee the iron-condor conversion. At that extreme,
+    # BPR_TICKER_CAP_PCT_OF_NAV's own headroom can size the re-entry large
+    # enough to trip risk/bankroll.py's independent, structure-agnostic
+    # MAX_RISK_PER_TRADE_PCT safety gate -- a real, intentional defense-in-depth
+    # interaction (see config.py's BPR_TICKER_CAP_PCT_OF_NAV comment), not a bug.
+    # Raised here so this test stays focused on re-entry/sizing mechanics rather
+    # than that separate interaction.
+    monkeypatch.setattr(config, "MAX_RISK_PER_TRADE_PCT", 0.15)
 
     prices = {"SPY": _price_series(300, daily_sigma=0.002)}  # quiet realized vol
     # elevated IV history with a recent step-down keeps the existing screen

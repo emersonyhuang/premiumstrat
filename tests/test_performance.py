@@ -19,12 +19,12 @@ def logger(tmp_path):
 
 def _add_closed_trade(
     logger, trade_id, entry_ts, exit_ts, realized_pnl, credit_received=800.0, underlying="SPY", mode="backtest",
-    size_multiplier=1.0,
+    size_multiplier=1.0, run_id=None,
 ):
     logger.record_entry(
         trade_id=trade_id, strategy="etf_premium", underlying=underlying, structure="short_strangle",
         entry_ts=entry_ts, expiration="2025-01-08", strikes=[480, 520], entry_iv=0.20, entry_delta=0.20,
-        credit_received=credit_received, mode=mode, size_multiplier=size_multiplier,
+        credit_received=credit_received, mode=mode, size_multiplier=size_multiplier, run_id=run_id,
     )
     logger.record_exit(trade_id=trade_id, exit_ts=exit_ts, exit_price=50.0, exit_reason="expired", realized_pnl=realized_pnl)
 
@@ -60,6 +60,85 @@ def test_compute_strategy_market_correlation_nan_with_insufficient_overlap(logge
     trades = logger.get_trades(mode="backtest")
     prices = pd.Series([100], index=[pd.Timestamp("2025-01-01")])  # single point, no return computable
     assert np.isnan(performance.compute_strategy_market_correlation(trades, prices))
+
+
+# -- debug_market_correlation_alignment ---------------------------------------------
+
+
+def test_debug_alignment_diagnoses_missing_market_series(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0)
+    trades = logger.get_trades(mode="backtest")
+
+    diag = performance.debug_market_correlation_alignment(trades, None)
+    assert diag["market_price_series_provided"] is False
+    assert "never supplied" in diag["diagnosis"]
+
+
+def test_debug_alignment_diagnoses_no_closed_trades(logger):
+    logger.record_entry(
+        trade_id="open1", strategy="etf_premium", underlying="SPY", structure="short_strangle",
+        entry_ts="2025-01-01T00:00:00", expiration="2025-01-08", strikes=[480, 520],
+        entry_iv=0.20, entry_delta=0.20, credit_received=800.0, mode="backtest",
+    )
+    trades = logger.get_trades(mode="backtest")
+    prices = pd.Series([100, 110], index=pd.bdate_range("2025-01-01", periods=2))
+
+    diag = performance.debug_market_correlation_alignment(trades, prices)
+    assert diag["closed_trade_count"] == 0
+    assert "No closed trades" in diag["diagnosis"]
+
+
+def test_debug_alignment_diagnoses_trades_outside_market_date_range(logger):
+    _add_closed_trade(logger, "t1", "2025-06-01T00:00:00", "2025-06-08T00:00:00", 100.0)
+    trades = logger.get_trades(mode="backtest")
+    # benchmark series only covers January -- nowhere near the trade's June window
+    prices = pd.Series([100, 110], index=pd.bdate_range("2025-01-01", periods=2))
+
+    diag = performance.debug_market_correlation_alignment(trades, prices)
+    assert diag["trades_outside_market_date_range"] == 1
+    assert diag["usable_pairs"] == 0
+    assert "date-index misalignment" in diag["diagnosis"]
+
+
+def test_debug_alignment_diagnoses_insufficient_window(logger):
+    _add_closed_trade(logger, "t1", "2025-01-01T00:00:00", "2025-01-02T00:00:00", 100.0)
+    trades = logger.get_trades(mode="backtest")
+    prices = pd.Series([100], index=[pd.Timestamp("2025-01-01")])  # only one point in range
+
+    diag = performance.debug_market_correlation_alignment(trades, prices)
+    assert diag["trades_with_insufficient_window"] == 1
+    assert diag["usable_pairs"] == 0
+    assert "fewer than 2 benchmark price points" in diag["diagnosis"]
+
+
+def test_debug_alignment_diagnoses_zero_variance_series(logger):
+    _add_closed_trade(logger, "t1", "2025-01-02T00:00:00", "2025-01-03T00:00:00", 100.0)
+    _add_closed_trade(logger, "t2", "2025-01-06T00:00:00", "2025-01-07T00:00:00", 100.0)  # identical P&L both times
+    trades = logger.get_trades(mode="backtest")
+    dates = pd.bdate_range("2025-01-02", "2025-01-07")
+    prices = pd.Series([100, 110, 110, 90], index=dates)  # market varies, strategy P&L does not
+
+    diag = performance.debug_market_correlation_alignment(trades, prices)
+    assert diag["usable_pairs"] == 2
+    assert diag["strategy_returns_zero_variance"] is True
+    assert diag["market_returns_zero_variance"] is False
+    assert "strategy returns" in diag["diagnosis"]
+
+
+def test_debug_alignment_finds_no_issue_when_correlation_is_computable(logger):
+    _add_closed_trade(logger, "t1", "2025-01-02T00:00:00", "2025-01-03T00:00:00", 100.0)
+    _add_closed_trade(logger, "t2", "2025-01-06T00:00:00", "2025-01-07T00:00:00", -100.0)
+    trades = logger.get_trades(mode="backtest")
+    dates = pd.bdate_range("2025-01-02", "2025-01-07")
+    prices = pd.Series([100, 110, 110, 90], index=dates)
+
+    diag = performance.debug_market_correlation_alignment(trades, prices)
+    assert diag["usable_pairs"] == 2
+    assert diag["strategy_returns_zero_variance"] is False
+    assert diag["market_returns_zero_variance"] is False
+    assert "No nan-causing condition found" in diag["diagnosis"]
+    # cross-check against the actual function it's diagnosing
+    assert not np.isnan(performance.compute_strategy_market_correlation(trades, prices))
 
 
 def test_compute_portfolio_greeks_exposure_nets_short_and_long():
@@ -106,6 +185,16 @@ def test_generate_performance_report_filters_by_date_range(logger):
 
     report = performance.generate_performance_report(logger, mode="backtest", start="2025-05-01", end="2025-12-31")
     assert report["trade_count"] == 1
+
+
+def test_generate_performance_report_filters_by_run_id(logger):
+    _add_closed_trade(logger, "a1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 100.0, run_id="runA")
+    _add_closed_trade(logger, "a2", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 50.0, run_id="runA")
+    _add_closed_trade(logger, "b1", "2025-01-01T00:00:00", "2025-01-08T00:00:00", 999.0, run_id="runB")
+
+    result = performance.generate_performance_report(logger, mode="backtest", run_id="runA")
+    assert result["trade_count"] == 2
+    assert result["run_id"] == "runA"
 
 
 def test_export_report_csv_flattens_nested_dicts(tmp_path, logger):

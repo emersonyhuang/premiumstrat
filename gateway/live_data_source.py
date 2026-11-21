@@ -13,14 +13,20 @@ project does not bundle a market-data vendor to backfill it automatically.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from backtest.data_loader import HistoricalDataSource
 from gateway.chain_parser import fetch_option_chain_snapshot
-from gateway.moomoo_client import MoomooClient
 
 
 class LiveDataSource:
-    def __init__(self, client: MoomooClient, cache_dir: str | Path | None = None):
+    def __init__(self, client: Any, cache_dir: str | Path | None = None):
+        """
+        `client` is any broker client exposing get_market_snapshot/get_option_chain
+        in Moomoo's own record shape -- gateway.moomoo_client.MoomooClient or
+        gateway.ibkr_client.IBKRClient. See gateway/ibkr_client.py's module
+        docstring for why IBKR's client returns that same shape.
+        """
         self.client = client
         self._history = HistoricalDataSource(cache_dir=cache_dir)
         # Paper mode doesn't distinguish MODELED/HISTORICAL chain data the way a

@@ -28,18 +28,52 @@ one shot, exactly as before — that's the "baseline" a scaled backtest compares
 from __future__ import annotations
 
 import logging
+import math
 import uuid
+from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
+import pandas as pd
+
 import config
-from backtest.data_loader import IV_PROXY_SYMBOL_MAP
+from backtest.data_loader import DataNotFoundError
 from gateway.chain_parser import select_by_delta
 from strategies import vrp_screen
-from risk import vrp_sizing
+from risk import position_sizing, vrp_sizing
 from risk.bankroll import Leg, TradeProposal
 
 logger = logging.getLogger(__name__)
+
+
+# -- macro-event (e.g. FOMC) avoidance calendar (user-supplied) ------------------
+#
+# Unlike single-name earnings (which this ETF-basket strategy never needs to avoid
+# -- any one constituent's earnings surprise is diversified away in a broad ETF),
+# a scheduled Fed rate decision can move an entire basket's realized vol at once,
+# independent of any ticker's own VRP signal. Mirrors EarningsCalendarProvider's
+# exact pattern (strategies/earnings_premium.py): this project does not assume or
+# bundle any specific macro-calendar vendor -- wire get_event_dates() to your own
+# verified source (e.g. the Federal Reserve's own published FOMC schedule at
+# federalreserve.gov). The stub below is empty by default, so this gate is a
+# complete no-op until a real calendar is wired in.
+
+
+class MacroCalendarProvider(ABC):
+    @abstractmethod
+    def get_event_dates(self) -> set[date]:
+        """Real, known macro-event dates (e.g. FOMC decision days) new entries should avoid."""
+
+
+class StubMacroCalendarProvider(MacroCalendarProvider):
+    """No-op provider (empty calendar) -- entries are never blocked by this gate
+    unless you wire a real one via `dates` or your own data source."""
+
+    def __init__(self, dates: set | None = None):
+        self.dates = set(dates) if dates else set()
+
+    def get_event_dates(self) -> set[date]:
+        return set(self.dates)
 
 
 def _to_date(value) -> date:
@@ -104,6 +138,10 @@ class TranchePlan:
     is_iron_condor: bool = False
     tranches_done: int = 0
     last_tranche_date: date | None = None  # guards against entering more than one tranche per calendar day
+    target_delta: float | None = None  # set explicitly at plan creation (_plan_dynamic_entry) so every
+    # tranche of one plan uses the SAME delta the preview/sizing math was originally computed against;
+    # None (e.g. a plan built directly in a test) falls back to config.ETF_TARGET_DELTA via
+    # enter_position/build_entry_proposal's own None-handling, same as not passing target_delta at all
 
     @property
     def is_complete(self) -> bool:
@@ -125,27 +163,44 @@ class EtfPremiumState:
 
 
 class EtfPremiumStrategy:
-    def __init__(self, data_source, contract_multiplier: float = 100.0):
+    def __init__(self, data_source, contract_multiplier: float = 100.0, calendar_provider: MacroCalendarProvider | None = None):
         self.data_source = data_source
         self.contract_multiplier = contract_multiplier
+        self.calendar_provider = calendar_provider or StubMacroCalendarProvider()
         self.state: dict[str, EtfPremiumState] = {t: EtfPremiumState() for t in config.ETF_BASKET}
+
+    def _in_macro_avoidance_window(self, as_of_date) -> bool:
+        """
+        True if as_of_date falls within config.FOMC_AVOIDANCE_WINDOW_DAYS of any
+        date in self.calendar_provider's macro-event calendar. See
+        MacroCalendarProvider's module-level docstring -- this is a no-op (always
+        False) with the default StubMacroCalendarProvider's empty calendar.
+        """
+        as_of = _to_date(as_of_date)
+        window = config.FOMC_AVOIDANCE_WINDOW_DAYS
+        return any(abs((as_of - event_date).days) <= window for event_date in self.calendar_provider.get_event_dates())
 
     # -- screening ------------------------------------------------------------
 
     def screen_universe(self, as_of_date):
         price_data, iv_data = {}, {}
         for ticker in config.ETF_BASKET:
-            if ticker not in IV_PROXY_SYMBOL_MAP:
-                # Tickers with no configured IV proxy (see IV_PROXY_SYMBOL_MAP)
-                # have no IV cache file to load — get_iv_series would raise
-                # DataNotFoundError. Skip them here rather than crash the whole
-                # universe screen over one unconfigured ticker.
-                logger.debug(
-                    "Skipping ticker from universe screen due to missing IV configuration: %s", ticker
-                )
+            try:
+                # Both fetched before either dict is updated -- a ticker with
+                # price but no IV (or vice versa) must never appear in only
+                # one of the two dicts, which vrp_screen.run_screen isn't
+                # built to handle.
+                price_series = self.data_source.get_price_series(ticker)
+                iv_series = self.data_source.get_iv_series(ticker)
+            except DataNotFoundError:
+                # No ingested price/IV data for this ticker yet (see
+                # backtest.data_loader.ingest_ibkr_output) -- skip it here
+                # rather than crash the whole universe screen over one
+                # not-yet-populated ticker.
+                logger.debug("Skipping ticker from universe screen: no ingested price/IV data for %s", ticker)
                 continue
-            price_data[ticker] = self.data_source.get_price_series(ticker)
-            iv_data[ticker] = self.data_source.get_iv_series(ticker)
+            price_data[ticker] = price_series
+            iv_data[ticker] = iv_series
         return vrp_screen.run_screen(price_data, iv_data, as_of_date=as_of_date)
 
     # -- entry construction -----------------------------------------------------
@@ -157,17 +212,33 @@ class EtfPremiumStrategy:
         qty: int = 1,
         iron_condor: bool = False,
         expiration=None,
+        target_delta: float | None = None,
     ) -> tuple[TradeProposal, dict] | None:
+        """
+        `target_delta` defaults to config.ETF_TARGET_DELTA when not given --
+        the flat/baseline entry path (enter_position called directly, without
+        going through _plan_dynamic_entry) always uses this default, so its
+        behavior is unchanged. The dynamic-sizing path
+        (_plan_dynamic_entry) may pass a tighter delta when
+        config.ADAPTIVE_DELTA_ENABLED -- see _spread_percentile.
+        """
+        target_delta = config.ETF_TARGET_DELTA if target_delta is None else target_delta
         as_of_date = _to_date(as_of_date)
         expiration = next_weekly_expiration(as_of_date) if expiration is None else _to_date(expiration)
         spot = self.data_source.get_spot(ticker, as_of_date)
         chain = self.data_source.get_chain(ticker, expiration, as_of_date)
         if chain.empty:
+            logger.debug("Skipping %s entry on %s: chain is empty after liquidity/spread filtering", ticker, as_of_date)
             return None
 
-        call_row = select_by_delta(chain, config.ETF_TARGET_DELTA, "CALL")
-        put_row = select_by_delta(chain, config.ETF_TARGET_DELTA, "PUT")
+        call_row = select_by_delta(chain, target_delta, "CALL")
+        put_row = select_by_delta(chain, target_delta, "PUT")
         if call_row is None or put_row is None:
+            logger.debug(
+                "Skipping %s entry on %s: no strike within %.2f delta of target %.2f (call_row=%s, put_row=%s)",
+                ticker, as_of_date, config.DELTA_SELECTION_TOLERANCE, target_delta,
+                "found" if call_row is not None else "none", "found" if put_row is not None else "none",
+            )
             return None
 
         # Liquidity is only checked against real (HISTORICAL/live) quotes. A
@@ -177,12 +248,24 @@ class EtfPremiumStrategy:
         # purely theoretical price would just make every backtest without a real
         # chain vendor untradeable.
         if str(call_row.get("source")) != "MODELED":
-            for row in (call_row, put_row):
+            for leg_name, row in (("call", call_row), ("put", put_row)):
                 oi = row.get("open_interest")
                 vol = row.get("volume")
-                if oi is None or oi < config.ETF_MIN_OPEN_INTEREST:
+                # oi/vol are NaN (a pandas float), not None, whenever the gateway
+                # couldn't report a real value -- NaN < threshold is always False,
+                # so treat NaN the same as missing/None here (fail closed) rather
+                # than silently letting an unreported value through unchecked.
+                if oi is None or oi != oi or oi < config.ETF_MIN_OPEN_INTEREST:
+                    logger.debug(
+                        "Skipping %s entry on %s: %s leg (strike %s) open_interest=%s below ETF_MIN_OPEN_INTEREST %s",
+                        ticker, as_of_date, leg_name, row.get("strike"), oi, config.ETF_MIN_OPEN_INTEREST,
+                    )
                     return None
-                if vol is None or vol < config.ETF_MIN_VOLUME:
+                if vol is None or vol != vol or vol < config.ETF_MIN_VOLUME:
+                    logger.debug(
+                        "Skipping %s entry on %s: %s leg (strike %s) volume=%s below ETF_MIN_VOLUME %s",
+                        ticker, as_of_date, leg_name, row.get("strike"), vol, config.ETF_MIN_VOLUME,
+                    )
                     return None
 
         legs = [
@@ -210,8 +293,8 @@ class EtfPremiumStrategy:
             structure = "iron_condor"
 
         dte = max((expiration - as_of_date).days, 1)
-        realized_vol_series = vrp_screen.realized_vol(
-            self.data_source.get_price_series(ticker), window=config.REALIZED_VOL_WINDOW_DAYS
+        realized_vol_series = vrp_screen.realized_vol_from_source(
+            self.data_source, ticker, window=config.REALIZED_VOL_WINDOW_DAYS
         )
         trimmed = realized_vol_series[realized_vol_series.index <= _pd_timestamp(as_of_date)]
         ann_vol = float(trimmed.dropna().iloc[-1]) if not trimmed.dropna().empty else 0.0
@@ -240,7 +323,7 @@ class EtfPremiumStrategy:
             "put_row": put_row,
             "wing_call_row": wing_call_row,
             "wing_put_row": wing_put_row,
-            "entry_delta": config.ETF_TARGET_DELTA,
+            "entry_delta": target_delta,
         }
         return proposal, meta
 
@@ -253,9 +336,12 @@ class EtfPremiumStrategy:
         iron_condor: bool = False,
         size_multiplier: float = 1.0,
         expiration=None,
+        target_delta: float | None = None,
     ) -> str | None:
         as_of_date = _to_date(as_of_date)
-        built = self.build_entry_proposal(ticker, as_of_date, qty=qty, iron_condor=iron_condor, expiration=expiration)
+        built = self.build_entry_proposal(
+            ticker, as_of_date, qty=qty, iron_condor=iron_condor, expiration=expiration, target_delta=target_delta
+        )
         if built is None:
             return None
         proposal, meta = built
@@ -266,7 +352,56 @@ class EtfPremiumStrategy:
         if iron_condor:
             wing_call_debit = engine.fill_leg(float(meta["wing_call_row"]["mid"]), "BUY")
             wing_put_debit = engine.fill_leg(float(meta["wing_put_row"]["mid"]), "BUY")
-            net_credit = (call_credit + put_credit - wing_call_debit - wing_put_debit) * self.contract_multiplier * qty
+            per_contract_net_credit = (call_credit + put_credit - wing_call_debit - wing_put_debit) * self.contract_multiplier
+            per_contract_bpr = vrp_sizing.compute_iron_condor_max_loss(
+                short_call_strike=float(meta["call_row"]["strike"]),
+                long_call_strike=float(meta["wing_call_row"]["strike"]),
+                short_put_strike=float(meta["put_row"]["strike"]),
+                long_put_strike=float(meta["wing_put_row"]["strike"]),
+                net_credit=per_contract_net_credit,
+                contract_multiplier=self.contract_multiplier,
+                qty=1,
+            )
+        else:
+            per_contract_net_credit = (call_credit + put_credit) * self.contract_multiplier
+            per_contract_bpr = position_sizing.estimate_naked_strangle_bpr(
+                spot=proposal.underlying_price,
+                call_strike=float(meta["call_row"]["strike"]),
+                put_strike=float(meta["put_row"]["strike"]),
+                call_premium=float(meta["call_row"]["mid"]),
+                put_premium=float(meta["put_row"]["mid"]),
+                contract_multiplier=self.contract_multiplier,
+            )
+
+        if config.ETF_DYNAMIC_SIZING_ENABLED:
+            # Re-validate ticker-/portfolio-level BPR headroom against CURRENT
+            # engine state before booking -- closes the gap where a multi-day
+            # tranche plan's qty was only ever checked against portfolio_open_bpr
+            # as it stood at PLAN CREATION time (see
+            # position_sizing.headroom_capped_qty's docstring for the real
+            # backtest finding that motivated this: many tickers' concurrently
+            # in-flight tranche plans collectively pushed aggregate BPR to 84.5%
+            # of NAV, well past the intended 50% hard cap, with no single plan's
+            # own sizing check ever seeing that cumulative effect coming).
+            qty = position_sizing.headroom_capped_qty(
+                nav=engine.net_liq,
+                portfolio_open_bpr=engine.portfolio_open_bpr,
+                ticker_open_bpr=engine.bpr_by_ticker.get(ticker, 0.0),
+                vrp_multiplier=size_multiplier,
+                per_contract_bpr=per_contract_bpr,
+                requested_qty=qty,
+            )
+            if qty <= 0:
+                logger.info(
+                    "Skipping %s entry for %s on %s -- no BPR headroom left against current portfolio/ticker state",
+                    proposal.structure, ticker, as_of_date,
+                )
+                return None
+            for leg in proposal.legs:
+                leg.qty = qty
+
+        if iron_condor:
+            net_credit = per_contract_net_credit * qty
             proposal.credit_received = net_credit
             proposal.max_theoretical_loss = vrp_sizing.compute_iron_condor_max_loss(
                 short_call_strike=float(meta["call_row"]["strike"]),
@@ -277,8 +412,12 @@ class EtfPremiumStrategy:
                 contract_multiplier=self.contract_multiplier,
                 qty=qty,
             )
+            # For a defined-risk credit spread, the max theoretical loss IS the
+            # margin requirement -- not an approximation, unlike the naked case below.
+            proposal.bpr = proposal.max_theoretical_loss
         else:
-            proposal.credit_received = (call_credit + put_credit) * self.contract_multiplier * qty
+            proposal.credit_received = per_contract_net_credit * qty
+            proposal.bpr = per_contract_bpr * qty
 
         proposal.size_multiplier = size_multiplier
 
@@ -305,7 +444,14 @@ class EtfPremiumStrategy:
     # -- dynamic VRP sizing / tranching (config.ETF_DYNAMIC_SIZING_ENABLED) -----
 
     def _current_iv(self, ticker: str, as_of_date) -> float | None:
-        iv_series = self.data_source.get_iv_series(ticker)
+        try:
+            iv_series = self.data_source.get_iv_series(ticker)
+        except DataNotFoundError:
+            # No ingested IV data for this ticker yet (see
+            # backtest.data_loader.ingest_ibkr_output) -- treated the same as
+            # any other missing-data case below, no special-casing needed.
+            logger.debug("No ingested IV data for %s yet -- skipping VRP sizing measurement", ticker)
+            return None
         trimmed = iv_series[iv_series.index <= _pd_timestamp(as_of_date)]
         if trimmed.empty:
             return None
@@ -319,11 +465,27 @@ class EtfPremiumStrategy:
                 ticker, as_of_date, value,
             )
             return None
+        if value > config.VRP_SIZING_ABSOLUTE_IV_CAP:
+            # Distinct from the units-bug guard above: this value may be
+            # perfectly real (see config.VRP_SIZING_ABSOLUTE_IV_CAP's
+            # docstring), but it's still treated as missing data rather than
+            # sizing a position off an IV this elevated.
+            logger.warning(
+                "Current IV for %s on %s is %.4f -- above the configured absolute safety cap "
+                "(VRP_SIZING_ABSOLUTE_IV_CAP=%.4f). Treating as missing data and skipping sizing "
+                "for this ticker/bar, even though this value may be a real (not units-bugged) reading.",
+                ticker, as_of_date, value, config.VRP_SIZING_ABSOLUTE_IV_CAP,
+            )
+            return None
         return value
 
     def _rolling_rv(self, ticker: str, as_of_date) -> float | None:
-        price_series = self.data_source.get_price_series(ticker)
-        rv_series = vrp_screen.realized_vol(price_series, window=config.VRP_SIZING_RV_WINDOW_DAYS)
+        try:
+            rv_series = vrp_screen.realized_vol_from_source(
+                self.data_source, ticker, window=config.VRP_SIZING_RV_WINDOW_DAYS
+            )
+        except DataNotFoundError:
+            return None
         trimmed = rv_series[rv_series.index <= _pd_timestamp(as_of_date)].dropna()
         if trimmed.empty:
             return None
@@ -337,6 +499,65 @@ class EtfPremiumStrategy:
             )
             return None
         return value
+
+    def _trailing_spread_series(self, ticker: str, as_of_date):
+        """
+        Trailing VRP_Spread(t) = current_iv(t) - rolling_rv(t) for every day up
+        to and including as_of_date, trimmed to avoid look-ahead -- the shared
+        history both _spread_persistence and _spread_percentile are built on.
+        Returns an empty Series (not None/NaN) if this ticker has no ingested
+        price/IV data at all.
+        """
+        try:
+            iv_series = self.data_source.get_iv_series(ticker)
+            rv_series = vrp_screen.realized_vol_from_source(
+                self.data_source, ticker, window=config.VRP_SIZING_RV_WINDOW_DAYS
+            )
+        except DataNotFoundError:
+            return pd.Series(dtype=float)
+        cutoff = _pd_timestamp(as_of_date)
+        iv_trimmed = iv_series[iv_series.index <= cutoff]
+        rv_trimmed = rv_series[rv_series.index <= cutoff]
+        common_idx = iv_trimmed.index.intersection(rv_trimmed.index)
+        return (iv_trimmed.reindex(common_idx) - rv_trimmed.reindex(common_idx)).dropna()
+
+    def _spread_persistence(self, ticker: str, as_of_date) -> float:
+        """
+        Fraction (0-1) of the trailing config.VRP_SIZING_PERSISTENCE_LOOKBACK_DAYS
+        where this ticker's VRP_Spread stayed above VRP_SIZING_MIN_TRADEABLE_SPREAD
+        -- see vrp_sizing.compute_spread_persistence/compute_persistence_multiplier.
+        Returns NaN (not enough history/data) rather than raising -- callers treat
+        NaN as "don't throttle," the same missing-data handling as elsewhere here.
+        """
+        return vrp_sizing.compute_spread_persistence(self._trailing_spread_series(ticker, as_of_date))
+
+    def _spread_percentile(self, ticker: str, as_of_date, current_spread: float) -> float:
+        """
+        Percentile rank (0-100) of `current_spread` within this ticker's own
+        trailing config.ADAPTIVE_DELTA_LOOKBACK_DAYS VRP_Spread history -- see
+        vrp_sizing.compute_spread_percentile. Returns NaN (not enough history)
+        rather than raising; callers treat NaN as "don't adapt."
+        """
+        return vrp_sizing.compute_spread_percentile(
+            self._trailing_spread_series(ticker, as_of_date), current_spread
+        )
+
+    def _jump_fraction(self, ticker: str, as_of_date) -> float:
+        """
+        Fraction (0-1) of this ticker's trailing realized variance attributable
+        to jumps rather than diffusion -- see vrp_screen.compute_jump_fraction.
+        Returns NaN (not enough history/data) rather than raising; callers treat
+        NaN as "don't gate," the same missing-data handling as elsewhere here.
+        """
+        try:
+            price_series = self.data_source.get_price_series(ticker)
+        except DataNotFoundError:
+            return float("nan")
+        jump_series = vrp_screen.compute_jump_fraction(price_series, window=config.REALIZED_VOL_WINDOW_DAYS)
+        trimmed = jump_series[jump_series.index <= _pd_timestamp(as_of_date)].dropna()
+        if trimmed.empty:
+            return float("nan")
+        return float(trimmed.iloc[-1])
 
     def _measure_vrp(self, ticker: str, as_of_date) -> tuple[float, float, float, float | None] | None:
         """
@@ -355,47 +576,125 @@ class EtfPremiumStrategy:
             return None
         vrp_spread = vrp_sizing.compute_vrp_spread(current_iv, rolling_rv)
         multiplier = vrp_sizing.compute_size_multiplier(vrp_spread)
+        if multiplier is not None and config.VRP_SIZING_PERSISTENCE_ENABLED:
+            persistence = self._spread_persistence(ticker, as_of_date)
+            multiplier *= vrp_sizing.compute_persistence_multiplier(persistence)
 
         # Uses this module's own logger (module-level `logger`, initialized
         # below via logging.getLogger(__name__)) rather than print(), so
         # output is timestamped/leveled and testable via caplog like every
-        # other diagnostic message in this file. NOTE: unlike print(), this
-        # is NOT visible by default — Python's root logger is WARNING-level
-        # with no handler until something calls logging.basicConfig() (this
-        # project doesn't, anywhere). Run with, e.g.:
-        #   import logging; logging.basicConfig(level=logging.INFO)
-        # before invoking the backtest to see this on the console.
+        # other diagnostic message in this file. DEBUG level (not INFO) --
+        # this fires once per ticker per bar, so at INFO with the CLI's
+        # default log level it floods the console on any real backtest
+        # (millions of lines over a multi-year, full-basket run). Run with
+        # --log-level DEBUG to see it.
         # multiplier is None whenever vrp_spread <= 0 (the trade is skipped
         # entirely, not sized at 1x) -- %.2f can't format None, so that case
         # logs 0.0 rather than raising.
-        logger.info(
+        logger.debug(
             "DEBUG SIZING | Ticker: %s | IV: %.4f | RV: %.4f | Spread: %.4f | Multiplier: %.2f",
             ticker, current_iv, rolling_rv, vrp_spread, multiplier if multiplier is not None else 0.0,
         )
         return current_iv, rolling_rv, vrp_spread, multiplier
 
-    def _plan_dynamic_entry(self, ticker: str, as_of_date, measured=_UNMEASURED) -> TranchePlan | None:
+    def _plan_dynamic_entry(self, engine, ticker: str, as_of_date, measured=_UNMEASURED) -> TranchePlan | None:
         """
         Computes VRP_Spread and builds a TranchePlan, or None if the trade
         should be skipped this cycle. `measured` lets a caller that already
         called _measure_vrp this bar (e.g. on_bar's unconditional per-ticker
         pass) pass that result straight through instead of measuring twice.
+
+        total_qty is sized against NAV via risk/position_sizing.py (fractional
+        Kelly x this VRP multiplier, capped by ticker/portfolio BPR budgets) --
+        NOT vrp_sizing.multiplier_to_qty's old flat "1-3 contracts" scale.
+        Pulls a qty=1 preview chain (build_entry_proposal) purely to read this
+        ticker's actual strikes/mid prices/deltas for the sizing math; the
+        real position is built fresh, from live fills, once tranche entry
+        actually happens (see _enter_next_tranche -> enter_position).
         """
         if measured is _UNMEASURED:
             measured = self._measure_vrp(ticker, as_of_date)
         if measured is None:
             return None
-        _current_iv, _rolling_rv, _vrp_spread, multiplier = measured
+        current_iv, rolling_rv, vrp_spread, multiplier = measured
         if multiplier is None:
             return None
+        if self._in_macro_avoidance_window(as_of_date):
+            logger.info(
+                "Skipping new entry for %s on %s -- within FOMC/macro-event avoidance window", ticker, as_of_date
+            )
+            return None
+        jump_fraction = self._jump_fraction(ticker, as_of_date)
+        if not math.isnan(jump_fraction) and jump_fraction > config.MAX_JUMP_FRACTION:
+            logger.info(
+                "Skipping new entry for %s on %s -- jump_fraction %.2f exceeds MAX_JUMP_FRACTION %.2f "
+                "(recent realized vol looks jump-driven, not diffusive)",
+                ticker, as_of_date, jump_fraction, config.MAX_JUMP_FRACTION,
+            )
+            return None
 
-        total_qty = vrp_sizing.multiplier_to_qty(multiplier)
+        target_delta = config.ETF_TARGET_DELTA
+        if config.ADAPTIVE_DELTA_ENABLED:
+            spread_percentile = self._spread_percentile(ticker, as_of_date, vrp_spread)
+            if not math.isnan(spread_percentile) and spread_percentile >= config.ADAPTIVE_DELTA_PERCENTILE_THRESHOLD:
+                target_delta = config.ADAPTIVE_DELTA_TIGHTENED
+                logger.info(
+                    "Tightening target delta for %s on %s to %.2f -- VRP_Spread at the %.0fth percentile "
+                    "of its own trailing history (>= ADAPTIVE_DELTA_PERCENTILE_THRESHOLD %.0f)",
+                    ticker, as_of_date, target_delta, spread_percentile, config.ADAPTIVE_DELTA_PERCENTILE_THRESHOLD,
+                )
+
+        as_of_date = _to_date(as_of_date)
+        is_iron_condor = vrp_sizing.requires_iron_condor(multiplier)
+        expiration = next_weekly_expiration(as_of_date)
+        built = self.build_entry_proposal(
+            ticker, as_of_date, qty=1, iron_condor=is_iron_condor, expiration=expiration, target_delta=target_delta
+        )
+        if built is None:
+            return None
+        preview_proposal, meta = built
+
+        wing_kwargs = {}
+        if is_iron_condor:
+            wing_kwargs = dict(
+                wing_call_strike=float(meta["wing_call_row"]["strike"]),
+                wing_put_strike=float(meta["wing_put_row"]["strike"]),
+                wing_call_mid=float(meta["wing_call_row"]["mid"]),
+                wing_put_mid=float(meta["wing_put_row"]["mid"]),
+            )
+
+        sized = position_sizing.size_dynamic_entry(
+            nav=engine.net_liq,
+            portfolio_open_bpr=engine.portfolio_open_bpr,
+            ticker_open_bpr=engine.bpr_by_ticker.get(ticker, 0.0),
+            vrp_multiplier=multiplier,
+            is_iron_condor=is_iron_condor,
+            spot=preview_proposal.underlying_price,
+            call_strike=float(meta["call_row"]["strike"]),
+            put_strike=float(meta["put_row"]["strike"]),
+            call_mid=float(meta["call_row"]["mid"]),
+            put_mid=float(meta["put_row"]["mid"]),
+            call_delta=float(meta["call_row"]["delta"]),
+            put_delta=float(meta["put_row"]["delta"]),
+            current_iv=current_iv,
+            rolling_rv=rolling_rv,
+            contract_multiplier=self.contract_multiplier,
+            **wing_kwargs,
+        )
+        total_qty = sized.qty
+        if total_qty <= 0:
+            # NAV/BPR headroom (or the Kelly edge itself) doesn't support even
+            # 1 contract this cycle -- unlike the old flat scale, this is NOT
+            # forced up to a minimum of 1; the ticker/portfolio caps are hard.
+            return None
+
         return TranchePlan(
             total_qty=total_qty,
             tranche_qtys=vrp_sizing.tranche_quantities(total_qty),
-            expiration=next_weekly_expiration(_to_date(as_of_date)),
+            expiration=expiration,
             multiplier=multiplier,
-            is_iron_condor=vrp_sizing.requires_iron_condor(multiplier),
+            is_iron_condor=is_iron_condor,
+            target_delta=target_delta,
         )
 
     def _enter_next_tranche(self, engine, ticker: str, as_of_date, plan: TranchePlan) -> None:
@@ -406,13 +705,13 @@ class EtfPremiumStrategy:
         if qty > 0:
             self.enter_position(
                 engine, ticker, as_of_date, qty=qty, iron_condor=plan.is_iron_condor,
-                size_multiplier=plan.multiplier, expiration=plan.expiration,
+                size_multiplier=plan.multiplier, expiration=plan.expiration, target_delta=plan.target_delta,
             )
         if plan.is_complete:
             self.state[ticker].tranche_plan = None
 
     def _start_dynamic_entry(self, engine, ticker: str, as_of_date, measured=_UNMEASURED) -> None:
-        plan = self._plan_dynamic_entry(ticker, as_of_date, measured=measured)
+        plan = self._plan_dynamic_entry(engine, ticker, as_of_date, measured=measured)
         if plan is None:
             return
         state = self.state.setdefault(ticker, EtfPremiumState())
@@ -453,16 +752,10 @@ class EtfPremiumStrategy:
             # cached per ticker and threaded into _continue_tranche_plan /
             # _start_dynamic_entry below so each ticker is only measured (and
             # printed) once per bar, not twice.
+            # _measure_vrp (via _current_iv/_rolling_rv) already returns None
+            # for a ticker with no ingested price/IV data yet -- no separate
+            # pre-check needed here, unlike the old IV_PROXY_SYMBOL_MAP gate.
             for ticker in config.ETF_BASKET:
-                if ticker not in IV_PROXY_SYMBOL_MAP:
-                    # Same reasoning as screen_universe(): no configured IV
-                    # proxy means no IV cache file to load at all —
-                    # get_iv_series would raise DataNotFoundError.
-                    logger.debug(
-                        "Skipping VRP sizing measurement for %s: no IV proxy configured (see IV_PROXY_SYMBOL_MAP)",
-                        ticker,
-                    )
-                    continue
                 measured_by_ticker[ticker] = self._measure_vrp(ticker, as_of_date)
 
             # Advance any in-progress tranche plans next, so a ticker with a

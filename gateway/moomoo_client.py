@@ -2,9 +2,10 @@
 Educational/operational tool only. Not financial advice. Past strategy descriptions
 are not guarantees of future performance.
 
-OpenD gateway connection wrapper. Provides a quote context for market data (used by
-the backtest data loader for reconciliation and by paper mode for live quotes) and a
-trade context that is hardcoded to Moomoo's TrdEnv.SIMULATE paper-trading environment.
+OpenD gateway connection wrapper. Provides a quote context for market data (live
+quotes and option chains for paper mode -- historical price/IV backfilling is now
+Interactive Brokers' job, see scripts/download_ibkr_data.py) and a trade context
+that is hardcoded to Moomoo's TrdEnv.SIMULATE paper-trading environment.
 
 There is no code path here, or anywhere else in this project, that constructs a trade
 context against TrdEnv.REAL. Data returned from this gateway is always treated as data,
@@ -116,8 +117,8 @@ def close_dangling_connections() -> int:
     connection open, then clears them from the registry. Returns how many were
     closed. Call this immediately before opening a fresh, single connection in
     a routine that needs sole ownership of the OpenD connection slot (e.g.
-    alpha_bot_engine.py's download-data and paper subcommands) — it guards
-    against a prior call in the same process leaving a dangling session open.
+    alpha_bot_engine.py's paper subcommands) — it guards against a prior call
+    in the same process leaving a dangling session open.
     """
     dangling = list(_open_clients)
     for client in dangling:
@@ -224,51 +225,6 @@ class MoomooClient:
         return data
 
     @retry_with_backoff()
-    def request_history_kline(
-        self,
-        code: str,
-        start=None,
-        end=None,
-        ktype=None,
-        autype=None,
-        max_count: int | None = None,
-        page_req_key=None,
-    ):
-        """
-        Historical daily (or other) K-line data for backfilling the backtest
-        cache. `max_count=None` tells the SDK to page through *all* results
-        between start/end internally — see backtest/data_loader.download_backtest_data.
-        Returns (kline_dataframe, next_page_req_key).
-        """
-        self._rate_limiter.acquire()
-        from moomoo import RET_OK, AuType, KLType
-
-        ktype = KLType.K_DAY if ktype is None else ktype
-        autype = AuType.QFQ if autype is None else autype
-
-        ctx = self.connect_quote()
-        ret, data, next_page_req_key = ctx.request_history_kline(
-            code, start=start, end=end, ktype=ktype, autype=autype, max_count=max_count, page_req_key=page_req_key
-        )
-        if ret != RET_OK:
-            raise GatewayError(f"request_history_kline failed for {code!r}: {data}")
-        return data, next_page_req_key
-
-    @retry_with_backoff()
-    def get_history_kl_quota(self, get_detail: bool = False) -> dict:
-        """Remaining/used historical K-line quota — a separate, coarser-grained
-        quota from the per-30s API rate limit RateLimiter enforces above."""
-        self._rate_limiter.acquire()
-        from moomoo import RET_OK
-
-        ctx = self.connect_quote()
-        ret, result = ctx.get_history_kl_quota(get_detail=get_detail)
-        if ret != RET_OK:
-            raise GatewayError(f"get_history_kl_quota failed: {result}")
-        used_quota, remain_quota, detail_list = result
-        return {"used_quota": used_quota, "remain_quota": remain_quota, "detail_list": detail_list}
-
-    @retry_with_backoff()
     def get_option_chain(self, code: str, start=None, end=None, option_type="ALL", option_cond_type="ALL"):
         self._rate_limiter.acquire()
         from moomoo import RET_OK
@@ -306,14 +262,21 @@ class MoomooClient:
     # -- trade (paper / SIMULATE only) --------------------------------------
 
     @retry_with_backoff()
-    def place_order(self, price: float, qty: float, code: str, trd_side, order_type="NORMAL"):
+    def place_order(self, price: float, qty: float, code: str, side: str, order_type="NORMAL"):
+        """
+        `side` is a plain "BUY"/"SELL" string, not a Moomoo-native enum -- this
+        keeps the caller (execution/order_router.py) broker-agnostic so it can
+        hand the same call shape to gateway/ibkr_client.py's IBKRClient. The
+        mapping to Moomoo's own TrdSide enum happens here, internally.
+        """
         if self.mode != "paper":
             raise UsageError("place_order() must not be called outside paper mode")
         if not self._unlocked:
             raise GatewayError("Trade is not unlocked; call unlock_trade() first")
         self._rate_limiter.acquire()
-        from moomoo import RET_OK, TrdEnv
+        from moomoo import RET_OK, TrdEnv, TrdSide
 
+        trd_side = TrdSide.SELL if side.upper() == "SELL" else TrdSide.BUY
         ctx = self.connect_trade()
         ret, data = ctx.place_order(
             price=price, qty=qty, code=code, trd_side=trd_side, order_type=order_type, trd_env=TrdEnv.SIMULATE
